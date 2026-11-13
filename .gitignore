@@ -1,0 +1,24 @@
+
+# Python virtual environment
+.venv/
+
+# Python temporary files
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local databases and vector storage
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+chroma_data/
+
+# Local environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Mac and editor files
+.DS_Store
+.vscode/
