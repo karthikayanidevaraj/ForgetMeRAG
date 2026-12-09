@@ -23,6 +23,7 @@ import re
 import sqlite3
 import time
 
+from . import audit
 from .embeddings import HashingEmbedder, tokenize
 from .vector_backends import InMemoryCollection
 
@@ -90,7 +91,15 @@ class ForgetMeRAG:
         self.generator = generator or extractive_generator
         self.fault = None  # name of a stage at which to raise SimulatedCrash
         self.stats = {"hits_dropped_by_verification": 0}
+        self.db_path = db_path
+        # Files whose raw bytes the deletion certificate scans. Add your
+        # Chroma persistence directory here to include it.
+        self.disk_paths = [db_path] if db_path != ":memory:" else []
         self.conn = sqlite3.connect(db_path)
+        if self.tracks_lineage:
+            # Overwrite deleted rows with zeros instead of leaving them in
+            # free pages of the database file.
+            self.conn.execute("PRAGMA secure_delete = ON")
         self._create_schema()
 
     # ------------------------------------------------------------------ setup
@@ -165,6 +174,14 @@ class ForgetMeRAG:
                 document_id INTEGER NOT NULL,
                 chunk_id INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS permissions_user
+                ON permissions (user_id);
+            CREATE INDEX IF NOT EXISTS sources_doc
+                ON answer_sources (document_id);
+            CREATE INDEX IF NOT EXISTS sources_cache
+                ON answer_sources (cache_id);
+            CREATE INDEX IF NOT EXISTS cache_user
+                ON answer_cache (user_id, question);
             CREATE TABLE IF NOT EXISTS deletion_log (
                 request_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL,
@@ -471,6 +488,14 @@ class ForgetMeRAG:
             raise ValueError(
                 "The owner cannot just drop access: transfer ownership "
                 "first, or delete the document globally")
+        if self.mode != "forgetmerag":
+            # Baselines: drop the permission row only. No cache purge,
+            # no verification.
+            self.conn.execute(
+                "DELETE FROM permissions WHERE document_id = ? "
+                "AND user_id = ?", (document_id, target_id))
+            self.conn.commit()
+            return {"kind": "revoke", "verified": None}
         probes = self._probe_texts(document_id)
         request_id = self._log_start("revoke", actor_id, document_id,
                                      target_id)
@@ -525,11 +550,23 @@ class ForgetMeRAG:
             (document_id,)).fetchall()]
 
     # ---------------------------------- deletion type 3: global deletion
-    def delete_document(self, actor_id, document_id):
-        """Owner permanently deletes a (possibly shared) document."""
+    def delete_document(self, actor_id, document_id, certify=False):
+        """Owner permanently deletes a (possibly shared) document.
+
+        certify=True additionally produces a content-based deletion
+        certificate (see audit.py): it fingerprints the document before
+        deletion and afterwards searches every table, every vector, the
+        embedding space, retrieval results and the raw database files for
+        it, without relying on metadata. Residue is repaired and the
+        document is certified again.
+        """
         self._require_role(actor_id, document_id, ("owner",))
         if self.mode != "forgetmerag":
             return self._baseline_delete(document_id)
+        if certify:
+            fingerprint = audit.capture(self, document_id)
+            report = self.delete_document(actor_id, document_id)
+            return self._certify(report, fingerprint)
 
         probes = self._probe_texts(document_id)
         plan = {
@@ -561,11 +598,6 @@ class ForgetMeRAG:
         if vector_ids:
             self.collection.delete(ids=vector_ids)
         self._checkpoint("after_vectors")
-        # Sweep for vectors that lineage missed (should find none).
-        orphans = self.collection.get(
-            where={"document_id": document_id})["ids"]
-        if orphans:
-            self.collection.delete(ids=orphans)
 
         # 2. Relational store, all in one transaction.
         try:
@@ -584,6 +616,15 @@ class ForgetMeRAG:
         deleted_at = time.perf_counter()
         report = self.verify_document_deleted(
             document_id, vector_ids, probes)
+        # Safety net, counted as verification: if a metadata scan finds
+        # vectors that lineage missed, remove them and verify again.
+        orphans = []
+        if report["remaining_vectors_by_metadata"]:
+            orphans = self.collection.get(
+                where={"document_id": document_id})["ids"]
+            self.collection.delete(ids=orphans)
+            report = self.verify_document_deleted(
+                document_id, vector_ids, probes)
         report.update({
             "kind": "global",
             "delete_ms": (deleted_at - started) * 1000,
@@ -592,6 +633,36 @@ class ForgetMeRAG:
             "cache_entries_purged": cache_purged,
         })
         self._log_finish(request_id, report)
+        return report
+
+    def certify_deletion(self, fingerprint):
+        """Run the content certificate for a fingerprint taken earlier."""
+        return audit.certify(self, fingerprint, self.disk_paths)
+
+    def _certify(self, report, fingerprint):
+        started = time.perf_counter()
+        self.conn.commit()
+        first = self.certify_deletion(fingerprint)
+        report["certificate"] = audit.public(first)
+        if not first["verified_application"]:
+            report["repaired"] = audit.repair(self, first)
+            second = self.certify_deletion(fingerprint)
+            report["certificate_before_repair"] = report["certificate"]
+            report["certificate"] = audit.public(second)
+        report["certify_ms"] = (time.perf_counter() - started) * 1000
+        cert = report["certificate"]
+        # 'verified' means deleted at application level (the proposal's
+        # scope); leftovers in files on disk are reported separately.
+        report["verified"] = bool(
+            report["verified"] and cert["verified_application"])
+        report["physically_clean"] = cert["verified_physical"]
+        self.conn.execute("""
+            UPDATE deletion_log SET report = ?, status = ?
+            WHERE request_id = (SELECT MAX(request_id) FROM deletion_log
+                                WHERE document_id = ? AND kind = 'global')
+        """, (json.dumps(report), "completed" if report["verified"]
+              else "failed", fingerprint.document_id))
+        self.conn.commit()
         return report
 
     def _baseline_delete(self, document_id):
@@ -824,6 +895,26 @@ class ForgetMeRAG:
             "WHERE request_id = ?", (request_id,))
         self._log_finish(request_id, report)
         return report
+
+    def physical_scrub(self, chroma_dir=None):
+        """Batch job: remove deleted records' leftovers from ChromaDB's own
+        files (operation log + free pages). See scrub.py. Run it
+        periodically or at shutdown, not after every deletion: VACUUM
+        rewrites the whole file."""
+        from .scrub import scrub_chroma
+
+        chroma_dir = chroma_dir or getattr(self, "chroma_dir", None)
+        if not chroma_dir:
+            return {"skipped": "no Chroma persistence directory"}
+        result = scrub_chroma(self.collection, chroma_dir)
+        self._log_start("physical_scrub", None, plan={})
+        self.conn.execute("""
+            UPDATE deletion_log SET status = ?, report = ?, completed_at = ?
+            WHERE request_id = (SELECT MAX(request_id) FROM deletion_log)
+        """, ("completed" if result.get("chroma_healthy_after") else
+              "failed", json.dumps(result), time.time()))
+        self.conn.commit()
+        return result
 
     def close(self):
         self.conn.close()

@@ -14,8 +14,10 @@ shared documents available to the collaborators who still have access.
 |---|---|
 | `forgetmerag/system.py` | The system: roles, permission-filtered search, answers + cache, three deletion types, versioned updates, crash recovery |
 | `forgetmerag/vector_backends.py` | ChromaDB backend, plus an in-memory store with the same API for tests |
+| `forgetmerag/audit.py` | Content-based deletion certificate: proves deletion from the content itself, not from metadata |
+| `forgetmerag/scrub.py` | Batch physical scrub of ChromaDB's operation log and free pages |
 | `forgetmerag/embeddings.py` | Deterministic hashing embedder (default) and optional sentence-transformers |
-| `tests/` | pytest suite (20 tests) |
+| `tests/` | pytest suite: 27 tests, run against both backends when ChromaDB is installed (53 runs) |
 | `experiments/run_evaluation.py` | Evaluation for proposal questions Q1–Q3 plus three extra experiments |
 | `database.py`, `vector_store.py`, `deletion.py`, `test_*.py`, `benchmark.py` | Original prototype, left unchanged for comparison |
 
@@ -25,6 +27,8 @@ shared documents available to the collaborators who still have access.
 pip install -r requirements.txt
 python -m pytest -q                        # runs against memory and Chroma
 python experiments/run_evaluation.py       # writes results/ (CSV + summary.md)
+python experiments/run_evaluation.py --scale-users 100,1000,3000   # bigger Q3 run
+python experiments/run_evaluation.py --only e7                     # one experiment
 python experiments/run_evaluation.py --docs 150 --users 50 --seed 7
 python experiments/run_evaluation.py --embedder st   # real embeddings
 ```
@@ -100,6 +104,39 @@ re-checked against current permissions before they are served.
 `recover()` re-runs any `pending` request. Every step can safely be repeated,
 so a crash at any point ends in a complete, verified deletion.
 
+### Proving deletion from the content, not the metadata
+
+Checking "no rows or vectors are *labelled* `document_id = X`" proves only
+that the labels are gone. A chunk copied under another id, a vector stored
+without its text, or deleted rows left in the database file's free pages
+all pass that check. `delete_document(owner, doc, certify=True)` therefore
+produces a **content-based deletion certificate** (`forgetmerag/audit.py`)
+that trusts no label:
+
+1. **Fingerprint (before deletion, in memory only).** This covers the
+   document's chunk texts, sentences, word 6-gram shingles, tokens that
+   appear nowhere else, and chunk embeddings.
+2. **Search everywhere after deletion.**
+   - every text value in **every SQLite table**
+   - the text of **every vector** in the store, whatever its metadata says
+   - the **embedding space**: each deleted chunk's embedding is queried, and
+     any vector with cosine ≥ 0.98 that has no text or carries the deleted
+     content counts as residue. This catches vectors kept without text.
+   - **retrieval attacks**: every chunk and every unique sentence is used as
+     an unfiltered query
+   - **raw bytes on disk**: the SQLite file, plus the Chroma directory if you
+     add it to `rag.disk_paths`
+3. **Shared vs unique content.** Text the deleted document shares with a
+   document that still exists (boilerplate, a quoted paragraph) is
+   legitimately kept and reported as `shared_shingles_kept_in_live_docs`.
+   Only content *unique* to the deleted document counts as residue.
+4. **Repair and certify again.** Residue vectors and stray rows in derived
+   tables are removed, and the certificate is recomputed. The certificate
+   stores counts only, never content.
+
+ForgetMeRAG also turns on `PRAGMA secure_delete`, so SQLite overwrites
+deleted rows instead of leaving them readable in the file.
+
 ### Updates
 
 `update_document` indexes the new version first so the document never
@@ -129,28 +166,161 @@ access code for project orion0012 is KA4821Y37."*
 | E2 id reuse | Q1 | does a deleted document leak to the next uploader who gets its id? |
 | E3 crash injection | “incomplete deletion” | consistency after a crash, access during a crash, recovery |
 | E4 isolation | Component B | other users retrieving a private document, filtered vs unfiltered |
+| E6 scale (Q3) | Q3 | prime n users × 3 docs; insert and per-deletion latency, p50/p95/p99 |
+| E7 proof of deletion | Q1, Q2 | metadata check vs content-based certificate; hidden mislabelled / embedding-only copies; raw bytes on disk |
+| E5 shared document | Components A–D | what each collaborator's search and generated answer return after an edit, a viewer leaving, the owner removing an editor, global deletion, and the owner erasing their account |
 
-### Findings from a first run
+### How deletion works for a shared document
 
-90 documents, in-memory backend, hashing embedder. **Re-run on your machine
-with Chroma before quoting numbers.**
+Document owned by A, shared with B (editor) and C (viewer):
 
-- Naive deletion left 330 orphan vectors. Raw vector search recovered 71% of
-  deleted secrets.
+| Event | Removed | Preserved |
+|---|---|---|
+| C leaves (`revoke_access(C, doc)`) | C's permission; C's cached answers that used the doc | the document, chunks, vectors; A's and B's access and caches |
+| A removes B (`revoke_access(A, doc, B)`) | B's permission; B's cached answers that used the doc | everything else |
+| B edits (`update_document(B, doc, ...)`) | old-version chunks, vectors, lineage; **every** collaborator's cached answers (they may be stale) | the document, now at version n+1, for A, B, C |
+| A deletes (`delete_document(A, doc)`) | access blocked for all, then vectors, chunks, lineage, permissions, versions, every collaborator's cached answers; verified | other documents |
+| A erases account (`delete_user_data(A)`) | A's permissions, query history, cached answers, A's id in history | the document, now owned by B, still available to B and C |
+
+Shared derived data (chunks, vectors) belongs to the *document*, not to a
+user. So when one collaborator leaves, nothing shared is deleted. Only the
+data tied to that person goes: their permission row and their cached
+answers. Shared data is deleted only by a global deletion, which only the
+owner can request.
+
+E5 result: when access is removed, both baselines block *search* correctly
+but still serve the content from the **answer cache**, to the viewer who left,
+the editor who was removed, and every collaborator after global deletion. The
+naive baseline also keeps serving pre-edit text. ForgetMeRAG passes all 18
+checks.
+
+### Q3 at scale (professor's design)
+
+The script primes the app with *n* users × 3 documents, then times 200
+single-document inserts and 300 single-document deletions. It reports the
+median (p50) and the tail (p95/p99/max). ForgetMeRAG's deletion time (write-ahead log + removing
+embeddings via lineage + SQL) is reported separately from its verification
+time.
+
+**Results with ChromaDB** (Windows laptop, hashing embedder, seed 42):
+
+| users / docs / vectors | strategy | insert p50 / p99 ms | delete p50 / p95 / p99 ms | verify p50 / p99 ms |
+|---|---|---|---|---|
+| 100 / 300 / 2.3k | naive | 20.2 / 36.5 | 8.0 / 9.4 / 10.2 | – |
+| | metadata | 20.0 / 31.4 | 14.5 / 17.8 / 19.9 | – |
+| | ForgetMeRAG | 22.2 / 47.8 | 14.8 / 18.5 / 20.4 | 11.6 / 33.7 |
+| 1000 / 3000 / 22k | naive | 20.6 / 34.7 | 7.5 / 8.4 / 8.9 | – |
+| | metadata | 21.2 / 32.5 | 17.6 / 20.9 / 25.9 | – |
+| | ForgetMeRAG | 25.3 / 65.2 | 17.3 / 21.5 / 24.0 | 24.0 / 60.3 |
+| 3000 / 9000 / 68k | naive | 22.4 / 41.0 | 7.5 / 8.2 / 8.6 | – |
+| | metadata | 22.9 / 37.8 | 24.5 / 31.2 / 34.5 | – |
+| | ForgetMeRAG | 23.4 / 36.8 | 19.5 / 33.0 / 37.9 | 51.4 / 196.0 |
+
+- **Insert:** lineage adds 0–5 ms to a median of about 20–25 ms, and less as
+  scale grows. The DB grows about 0.5 KB per document.
+- **Delete:** naive is fastest only because it never removes embeddings: all
+  300 deleted documents kept their vectors. Lineage deletion (by id) and
+  metadata-filter deletion cost about the same at small scale. At 9,000
+  documents lineage is about 20% faster at the median (19.5 vs 24.5 ms) with
+  a similar tail. The gap is smaller than with our in-memory store because
+  Chroma indexes metadata.
+- **Verification** is the cost that grows with the collection (p50 12 → 51
+  ms, p99 up to 196 ms). It is a separate, optional step.
+
+Use `--only e6` to re-run just this experiment, e.g.
+`python experiments/run_evaluation.py --only e6 --scale-users 100,1000,3000`.
+
+### Proof of deletion (E7, 20 deletions per condition)
+
+The certificate has two levels. **Application level** means nothing the
+application can read or retrieve: SQL rows, vector texts, embeddings and
+retrieval attacks. **Physical level** means no bytes left in the database
+files on disk.
+
+| strategy | hidden copies | metadata check says deleted | content proof, application | physically clean on disk | secret still retrievable |
+|---|---|---|---|---|---|
+| naive | no / yes | 0% / 0% | 0% / 0% | 0% / 0% | 90% / 80% |
+| metadata | no / yes | **100% / 100%** | **0% / 0%** | 0% / 0% | 0% / 90% |
+| ForgetMeRAG (in-memory store) | no / yes | 100% / 100% | **100% / 100%** | 100% / 100% | 0% / 0% |
+| ForgetMeRAG (ChromaDB) | no / yes | 100% / 100% | **100% / 100%** | **0% / 0%** | 0% / 0% |
+
+- The metadata baseline *looks* perfect to a metadata check, yet the
+  content proof fails every time. Cached answers still contain the text, and
+  the SQLite file still holds the deleted rows' bytes. With hidden copies,
+  90% of secrets were still retrievable.
+- ForgetMeRAG's certificate found the hidden copies (text, embedding-only and
+  SQL) after all 20 planted deletions, removed them, and re-certified. Zero
+  application-level residue, and surviving documents were unaffected.
+- **Physical deletion depends on the storage engine.** Our own SQLite file is
+  clean thanks to `secure_delete`. With ChromaDB, though, words unique to
+  every deleted document were still in Chroma's files on disk after a
+  successful delete through Chroma's API. This is the boundary between
+  application-level and physical deletion that the proposal scoped out, now
+  measured. The "files with leftovers" column names the file. Chroma's
+  internal SQLite and write-ahead log are the likely place.
+
+### Physical deletion in ChromaDB
+
+`experiments/chroma_physical_deletion.py` deletes one record through
+Chroma's API and then inspects Chroma's files. With chromadb 1.5.9 on
+Windows:
+
+| step (cumulative, on a copy of chroma.sqlite3) | occurrences of the deleted text in the file |
+|---|---|
+| after `collection.delete()` (Chroma no longer returns it) | 6 |
+| checkpoint write-ahead log | 6 |
+| full-text-search `optimize` | 6 |
+| remove the record's earlier rows from Chroma's operation log (`embeddings_queue`) | 6 |
+| VACUUM | **0** |
+
+Chroma's delete is **logical**. The deleted text stays in a live row of
+Chroma's operation log, which keeps the original "add" operation, and in
+freed pages that are never overwritten. Neither step alone helps. Only
+removing the log row *and* rewriting the file does.
+
+`rag.physical_scrub()` (`forgetmerag/scrub.py`) does this safely as a
+**batch job**:
+- It only touches this collection's log rows, and only for ids the
+  collection no longer contains.
+- It removes only the operations *before* the final delete. The delete
+  itself is kept, so replaying the log still ends with the record deleted.
+- It then runs VACUUM and checks that Chroma still answers.
+
+It checks Chroma's schema first and skips, with a reason, if the layout is
+different. VACUUM rewrites the whole file, so run it periodically or at
+shutdown, not after every deletion.
+
+**E7 result with ChromaDB** (20 deletions per condition, one scrub after the
+batch):
+
+| hidden copies | clean on disk right after delete | clean on disk after scrub | Chroma healthy after | survivors retrievable | scrub time (whole batch) |
+|---|---|---|---|---|---|
+| no | 0% | **95%** | yes | 100% | 29 ms |
+| yes | 0% | **95%** | yes | 100% | 28 ms |
+
+The scrub cleaned `chroma.sqlite3` for every deleted document. The one
+remaining document (the same one in both runs) failed only on
+`data_level0.bin`, Chroma's HNSW vector-index file. That is a binary file
+the scrub does not touch. We have not confirmed the cause; one plausible
+explanation is that the index file is written from a preallocated buffer
+whose unused slots can hold stale memory. Removing that too would mean
+rebuilding the index, i.e. copying the live records into a fresh collection
+and dropping the old one. We list it as a limitation.
+
+### Other findings (90 documents)
+
+- Naive deletion left every deleted document's vectors behind. Raw vector
+  search recovered most of the secrets (71–83% depending on run).
 - Permission filtering hid those orphans from the owner, but **only until the
-  id was reused**. In 25 of 30 trials the next user to upload received the
-  deleted document's id and could retrieve its secret.
+  id was reused**. In 25 of 30 trials the next uploader received the deleted
+  document's id and could retrieve its secret.
 - Both baselines kept serving deleted secrets from the **answer cache** in
   100% of cases. Deleting vectors alone is not enough.
-- ForgetMeRAG: 0 leaks in every experiment, 100% fully deleted, and 60/60
-  crash trials recovered and verified. Ingest and retrieval latency stayed
-  within run-to-run noise of the baselines. The lineage table took about
-  45 KB for 90 documents.
-- The real cost is **verification**, not deletion: about 1 ms to delete versus
-  about 94 ms to verify here. Retrieval probes dominate, and the in-memory
-  store is pure Python, so expect this to be much smaller with Chroma.
+- ForgetMeRAG: 0 leaks in every experiment, 100% fully deleted, 60/60 crash
+  trials recovered and verified.
 - Unfiltered search, the original prototype's behaviour, let another user
-  retrieve a private document's secret 28% of the time. Filtered search: 0%.
+  retrieve a private document's secret about 28–40% of the time. Filtered
+  search: 0%.
 
 ### Limitations
 

@@ -10,7 +10,7 @@ identical vectors.
   the test suite run where chromadb is not installed.
 """
 
-import math
+import numpy as np
 
 
 def _matches(metadata, where):
@@ -42,65 +42,107 @@ def _matches(metadata, where):
 
 
 class InMemoryCollection:
+    """Numpy-backed store with Chroma's API (cosine distance). Fast enough
+    for tens of thousands of vectors, so scale experiments can run without
+    Chroma installed."""
+
     def __init__(self, name="memory"):
         self.name = name
-        self._rows = {}  # id -> (embedding, document, metadata)
+        self._slot = {}          # id -> row index
+        self._ids = []
+        self._docs = []
+        self._meta = []
+        self._emb = None         # (capacity, dim) unit vectors
+        self._active = None      # (capacity,) bool
+
+    def _ensure(self, needed, dim):
+        if self._emb is None:
+            cap = max(1024, needed)
+            self._emb = np.zeros((cap, dim), dtype=np.float32)
+            self._active = np.zeros(cap, dtype=bool)
+        elif needed > len(self._emb):
+            cap = max(needed, 2 * len(self._emb))
+            emb = np.zeros((cap, self._emb.shape[1]), dtype=np.float32)
+            emb[:len(self._emb)] = self._emb
+            active = np.zeros(cap, dtype=bool)
+            active[:len(self._active)] = self._active
+            self._emb, self._active = emb, active
 
     def add(self, ids, embeddings, documents=None, metadatas=None):
+        if not ids:
+            return
         documents = documents or [None] * len(ids)
         metadatas = metadatas or [{}] * len(ids)
-        for i, e, d, m in zip(ids, embeddings, documents, metadatas):
-            if i in self._rows:
+        vectors = np.asarray(embeddings, dtype=np.float32)
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        vectors = vectors / np.where(norms == 0, 1, norms)
+        self._ensure(len(self._ids) + len(ids), vectors.shape[1])
+        for i, vec, doc, meta in zip(ids, vectors, documents, metadatas):
+            if i in self._slot:
                 raise ValueError(f"ID already exists: {i}")
-            self._rows[i] = (list(e), d, dict(m))
+            row = len(self._ids)
+            self._slot[i] = row
+            self._ids.append(i)
+            self._docs.append(doc)
+            self._meta.append(dict(meta))
+            self._emb[row] = vec
+            self._active[row] = True
 
     def upsert(self, ids, embeddings, documents=None, metadatas=None):
-        for i in ids:
-            self._rows.pop(i, None)
+        self.delete(ids=list(ids))
         self.add(ids, embeddings, documents, metadatas)
 
-    def delete(self, ids=None, where=None):
-        targets = set(self._select(ids, where))
-        for i in targets:
-            self._rows.pop(i, None)
-
     def _select(self, ids=None, where=None):
-        candidates = ids if ids is not None else list(self._rows)
-        return [
-            i for i in candidates
-            if i in self._rows and _matches(self._rows[i][2], where)
-        ]
+        if ids is not None:
+            rows = [self._slot[i] for i in ids if i in self._slot]
+        else:
+            rows = sorted(self._slot.values())
+        if where:
+            rows = [r for r in rows if _matches(self._meta[r], where)]
+        return rows
+
+    def delete(self, ids=None, where=None):
+        for row in self._select(ids, where):
+            self._active[row] = False
+            del self._slot[self._ids[row]]
 
     def get(self, ids=None, where=None, include=None):
-        selected = self._select(ids, where)
+        rows = self._select(ids, where)
         return {
-            "ids": selected,
-            "documents": [self._rows[i][1] for i in selected],
-            "metadatas": [self._rows[i][2] for i in selected],
+            "ids": [self._ids[r] for r in rows],
+            "documents": [self._docs[r] for r in rows],
+            "metadatas": [self._meta[r] for r in rows],
         }
 
     def query(self, query_embeddings, n_results=10, where=None,
               include=None):
         out = {"ids": [], "documents": [], "metadatas": [], "distances": []}
-        candidates = self._select(None, where)
+        if where:
+            rows = np.array(self._select(None, where), dtype=np.int64)
+        elif self._active is not None:
+            rows = np.flatnonzero(self._active)
+        else:
+            rows = np.array([], dtype=np.int64)
         for q in query_embeddings:
-            q_norm = math.sqrt(sum(v * v for v in q)) or 1.0
-            scored = []
-            for i in candidates:
-                e = self._rows[i][0]
-                e_norm = math.sqrt(sum(v * v for v in e)) or 1.0
-                cosine = sum(a * b for a, b in zip(q, e)) / (q_norm * e_norm)
-                scored.append((1.0 - cosine, i))
-            scored.sort()
-            top = scored[:n_results]
-            out["ids"].append([i for _, i in top])
-            out["documents"].append([self._rows[i][1] for _, i in top])
-            out["metadatas"].append([self._rows[i][2] for _, i in top])
-            out["distances"].append([d for d, _ in top])
+            if len(rows) == 0:
+                for key in out:
+                    out[key].append([])
+                continue
+            q = np.asarray(q, dtype=np.float32)
+            q = q / (np.linalg.norm(q) or 1.0)
+            sims = self._emb[rows] @ q
+            k = min(n_results, len(rows))
+            top = np.argpartition(-sims, k - 1)[:k]
+            top = top[np.argsort(-sims[top], kind="stable")]
+            chosen = rows[top]
+            out["ids"].append([self._ids[r] for r in chosen])
+            out["documents"].append([self._docs[r] for r in chosen])
+            out["metadatas"].append([self._meta[r] for r in chosen])
+            out["distances"].append([float(1 - sims[t]) for t in top])
         return out
 
     def count(self):
-        return len(self._rows)
+        return len(self._slot)
 
 
 def chroma_available():

@@ -1,0 +1,5 @@
+mode,crash_stage,trials,inconsistent_after_crash,retrievable_during_crash,listed_active_but_broken,recovered_and_verified
+metadata,after_vectors,20,20,0,20,0
+forgetmerag,after_mark,20,0,0,0,20
+forgetmerag,after_vectors,20,20,0,0,20
+forgetmerag,before_sql_commit,20,20,0,0,20

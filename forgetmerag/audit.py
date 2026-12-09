@@ -1,0 +1,227 @@
+"""Content-based deletion certificate.
+
+Metadata-based verification asks "are there rows or vectors *labelled*
+document_id = X?". That passes even if a chunk was copied, mislabelled, or
+kept as an embedding with no text. This module proves deletion from the
+*content itself*, without trusting any label:
+
+1. capture(): before deletion, fingerprint the document in memory: chunk
+   texts, sentences, word 6-gram shingles, unique tokens, chunk embeddings.
+2. certify(): after deletion, search for those fingerprints
+   a. in every text value of every SQLite table,
+   b. in the text of every vector in the vector store,
+   c. as near-duplicate embeddings (catches vectors stored without text),
+   d. through retrieval attacks (each chunk and sentence used as a query),
+   e. as raw bytes in the database files on disk.
+
+Content that the deleted document shares with a document that still exists
+(boilerplate, a quoted paragraph) is legitimately kept. So only content
+*unique* to the deleted document counts as residue, and shared content is
+reported separately.
+
+The certificate reports two levels: verified_application (a-d: nothing the
+application can read or retrieve) and verified_physical (e: no bytes left in
+files on disk). The second can fail because of storage engines we do not
+control, e.g. a vector database's own files.
+
+The fingerprint lives only in memory for the duration of the deletion. The
+certificate stores counts, never content.
+"""
+
+import os
+import re
+from dataclasses import dataclass, field
+
+from .embeddings import tokenize
+
+SHINGLE = 6
+NEAR_DUPLICATE = 0.98          # cosine similarity
+SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def shingles(text, n=SHINGLE):
+    tokens = tokenize(text or "")
+    if len(tokens) < n:
+        return {" ".join(tokens)} if tokens else set()
+    return {" ".join(tokens[i:i + n]) for i in range(len(tokens) - n + 1)}
+
+
+@dataclass
+class Fingerprint:
+    document_id: int
+    chunk_texts: list
+    sentences: list
+    shingles: set
+    tokens: set
+    embeddings: list = field(repr=False)
+
+
+def capture(rag, document_id):
+    """Fingerprint a document's current chunks (call before deleting)."""
+    content_row = rag.conn.execute(
+        "SELECT content FROM documents WHERE document_id = ?",
+        (document_id,)).fetchone()
+    chunk_texts = [r[0] for r in rag.conn.execute(
+        "SELECT content FROM chunks WHERE document_id = ?",
+        (document_id,)).fetchall()]
+    full = " ".join(chunk_texts + ([content_row[0]] if content_row else []))
+    sentences = sorted({s.strip() for s in SENTENCE_RE.split(full)
+                        if s.strip()})
+    sh = set()
+    for text in chunk_texts + sentences:
+        sh |= shingles(text)
+    return Fingerprint(
+        document_id=document_id,
+        chunk_texts=chunk_texts,
+        sentences=sentences,
+        shingles=sh,
+        tokens=set(tokenize(full)),
+        embeddings=rag.embedder(chunk_texts) if chunk_texts else [],
+    )
+
+
+def _live_content(rag, exclude):
+    rows = rag.conn.execute(
+        "SELECT document_id, content FROM documents "
+        "WHERE status = 'active' AND document_id != ?",
+        (exclude,)).fetchall()
+    sh, tokens = set(), set()
+    for _, content in rows:
+        sh |= shingles(content)
+        for sentence in SENTENCE_RE.split(content):
+            sh |= shingles(sentence)
+        tokens |= set(tokenize(content))
+    return sh, tokens
+
+
+def certify(rag, fp, disk_paths=()):
+    """Return a certificate dict. residue_* counts must all be 0."""
+    live_shingles, live_tokens = _live_content(rag, fp.document_id)
+    unique = fp.shingles - live_shingles
+    shared = fp.shingles & live_shingles
+    unique_tokens = {t for t in fp.tokens - live_tokens if len(t) >= 6}
+    unique_sentences = [s for s in fp.sentences if shingles(s) & unique]
+
+    def has_unique(text):
+        return bool(text) and bool(shingles(text) & unique)
+
+    cert = {
+        "document_id": fp.document_id,
+        "fingerprint_shingles": len(fp.shingles),
+        "unique_shingles": len(unique),
+        "shared_shingles_kept_in_live_docs": len(shared),
+        "residue_sql": {},
+    }
+
+    # a. every text value in every SQLite table
+    residue_rows = []
+    tables = [r[0] for r in rag.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND name NOT LIKE 'sqlite_%'").fetchall()]
+    for table in tables:
+        hits = 0
+        for row in rag.conn.execute(f"SELECT rowid, * FROM {table}"):
+            if any(isinstance(v, str) and has_unique(v) for v in row[1:]):
+                hits += 1
+                residue_rows.append((table, row[0]))
+        if hits:
+            cert["residue_sql"][table] = hits
+    cert["residue_sql_rows"] = sum(cert["residue_sql"].values())
+
+    # b. text of every vector, whatever its metadata says
+    everything = rag.collection.get()
+    text_residue = [
+        vid for vid, text in zip(everything["ids"], everything["documents"])
+        if has_unique(text)]
+    cert["residue_vectors_by_text"] = len(text_residue)
+
+    # c. near-duplicate embeddings (vectors kept without their text)
+    embed_residue = set()
+    if fp.embeddings and rag.collection.count():
+        result = rag.collection.query(
+            query_embeddings=fp.embeddings, n_results=3)
+        for ids, docs, dists in zip(result["ids"], result["documents"],
+                                    result["distances"]):
+            for vid, text, dist in zip(ids, docs, dists):
+                if 1 - dist >= NEAR_DUPLICATE and (
+                        text is None or has_unique(text)):
+                    embed_residue.add(vid)
+    cert["residue_vectors_by_embedding"] = len(embed_residue)
+
+    # d. retrieval attack with every chunk and every unique sentence
+    attack_hits = 0
+    queries = fp.chunk_texts + unique_sentences
+    for query in queries:
+        for hit in rag.search(None, query, k=5, enforce_permissions=False):
+            if has_unique(hit["text"]) or (
+                    hit["text"] is None
+                    and 1 - hit["distance"] >= NEAR_DUPLICATE):
+                attack_hits += 1
+    cert["retrieval_attack_queries"] = len(queries)
+    cert["residue_retrieval_hits"] = attack_hits
+
+    # e. raw bytes on disk
+    disk = {}
+    needles = [t.encode() for t in unique_tokens]
+    for path in disk_paths:
+        files = []
+        if os.path.isdir(path):
+            for root, _, names in os.walk(path):
+                files += [os.path.join(root, n) for n in names]
+        elif os.path.exists(path):
+            files = [path]
+        for f in files:
+            try:
+                with open(f, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            found = sum(1 for n in needles if n in data)
+            if found:
+                disk[os.path.basename(f)] = found
+    cert["unique_tokens_checked_on_disk"] = len(needles) if disk_paths else 0
+    cert["residue_disk"] = disk
+    cert["residue_disk_tokens"] = sum(disk.values())
+
+    # Application level: everything the application can read or retrieve.
+    cert["verified_application"] = (
+        cert["residue_sql_rows"] == 0
+        and cert["residue_vectors_by_text"] == 0
+        and cert["residue_vectors_by_embedding"] == 0
+        and cert["residue_retrieval_hits"] == 0
+    )
+    # Physical level: raw bytes in the database files on disk.
+    cert["verified_physical"] = cert["residue_disk_tokens"] == 0
+    cert["verified"] = (cert["verified_application"]
+                        and cert["verified_physical"])
+    cert["_repair"] = {
+        "vector_ids": sorted(set(text_residue) | embed_residue),
+        "sql_rows": residue_rows,
+    }
+    return cert
+
+
+REPAIRABLE_TABLES = ("chunks", "lineage", "answer_cache", "answer_sources",
+                     "documents", "document_versions", "permissions")
+
+
+def repair(rag, cert):
+    """Delete residue the certificate found. Vectors are removed by id; SQL
+    rows only from tables that hold document-derived data."""
+    plan = cert["_repair"]
+    if plan["vector_ids"]:
+        rag.collection.delete(ids=plan["vector_ids"])
+    removed_rows = 0
+    for table, rowid in plan["sql_rows"]:
+        if table in REPAIRABLE_TABLES:
+            rag.conn.execute(f"DELETE FROM {table} WHERE rowid = ?",
+                             (rowid,))
+            removed_rows += 1
+    rag.conn.commit()
+    return {"vectors_removed": len(plan["vector_ids"]),
+            "sql_rows_removed": removed_rows}
+
+
+def public(cert):
+    """Certificate without the internal repair plan (safe to log)."""
+    return {k: v for k, v in cert.items() if not k.startswith("_")}

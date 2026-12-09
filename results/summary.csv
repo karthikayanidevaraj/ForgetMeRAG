@@ -1,0 +1,4 @@
+mode,deleted_docs,pre_retrieval_rate,Q1_leak_unfiltered_retrieval,Q1_leak_owner_retrieval,Q1_leak_generated_answer,Q2_fully_deleted_rate,Q2_residual_vectors_total,Q2_residual_sql_rows_total,Q2_residual_cached_answers_total,Q2_orphan_vectors_in_store,Q3_kept_docs_still_retrievable,Q3_ingest_ms_mean,Q3_ingest_ms_p95,Q3_retrieve_ms_mean,Q3_retrieve_ms_p95,Q3_delete_ms_mean,Q3_delete_ms_p95,Q3_verify_ms_mean,Q3_db_bytes,Q3_lineage_bytes,Q3_lineage_rows
+naive,30,1,0.8333333333333334,0,1,0,258,0,57,258,1,14.79374333503074,19.839224998577265,1.875858333854315,2.549310010363115,8.008180000373008,8.89591000159271,nan,397312,,0
+metadata,30,1,0,0,1,0,0,0,57,0,1,10.39422999941356,15.184264998242725,1.7386800008049856,2.1035500074503943,9.760593331399528,11.90484999679029,nan,397312,,0
+forgetmerag,30,1,0,0,0,1,0,0,0,0,1,15.608198332726412,20.830245002434822,2.277460000186693,2.560414999607019,15.639936667867005,19.368780003424035,11.711723333670912,430080,,448
