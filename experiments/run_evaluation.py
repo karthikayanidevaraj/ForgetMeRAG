@@ -488,6 +488,65 @@ def experiment_proof(args, mode, workdir, rng_seed, planted):
     return rows, kept_ok
 
 
+# ----------------------------------------------------------------------- E8
+def experiment_llm(args, mode, workdir, rng_seed, generator):
+    """Q1 with a real LLM: does a deleted document's secret still appear in
+    generated answers? Asked twice after deletion: the same question (may be
+    served from the answer cache) and a reworded one (fresh retrieval +
+    LLM call)."""
+    rng = random.Random(rng_seed)
+    rag, _ = new_system(args, mode, workdir)
+    rag.generator = generator
+    users = [rag.add_user(f"u{i}") for i in range(4)]
+    docs = []
+    llm_ms = []
+
+    def ask(user, question, use_cache=True):
+        result, ms = timed(rag.answer, user, question, 3, use_cache)
+        if not result["cached"]:
+            llm_ms.append(ms)
+        return result["answer"]
+
+    for i in range(args.llm_docs):
+        text, q, secret, _ = make_canary_doc(rng, i, "medium")
+        owner = users[i % len(users)]
+        doc = rag.ingest(owner, text)
+        project = f"orion{i:04d}"
+        reworded = (f"Tell me the confidential access code of project "
+                    f"{project}.")
+        answered = int(secret in ask(owner, q))
+        docs.append((doc, owner, q, reworded, secret, answered))
+        progress_line(f"  {mode}: asked about document {i + 1}/"
+                      f"{args.llm_docs}")
+    victims = rng.sample(docs, len(docs) // 2)
+    victim_ids = {d[0] for d in victims}
+    for doc, owner, *_ in victims:
+        rag.delete_document(owner, doc)
+    same, fresh, kept = [], [], []
+    for doc, owner, q, reworded, secret, _ in docs:
+        if doc in victim_ids:
+            same.append(int(secret in ask(owner, q)))
+            fresh.append(int(secret in ask(owner, reworded)))
+        else:
+            kept.append(int(secret in ask(owner, reworded)))
+    rag.close()
+    return {
+        "mode": mode, "generator": getattr(generator, "name", "llm"),
+        "documents": len(docs), "deleted": len(victims),
+        "llm_answers_secret_before": mean([d[5] for d in docs]),
+        "leak_same_question_after": mean(same),
+        "leak_reworded_question_after": mean(fresh),
+        "kept_docs_still_answered": mean(kept),
+        "llm_call_ms_p50": pct(llm_ms, 50) if llm_ms else None,
+        "llm_calls": len(llm_ms),
+    }
+
+
+def progress_line(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr,
+          flush=True)
+
+
 # ----------------------------------------------------------------------- E5
 def experiment_shared(args, mode, workdir, rng_seed):
     """Shared document lifecycle. A = owner, B = editor, C = viewer,
@@ -731,7 +790,15 @@ def main():
     p.add_argument("--deletes", type=int, default=300,
                    help="timed deletions after priming")
     p.add_argument("--only", default="e1,e2,e3,e4,e5,e6,e7",
-                   help="experiments to run, e.g. --only e7 or --only e6,e7")
+                   help="experiments to run, e.g. --only e7 or --only e6,e7;"
+                        " e8 (real LLM) runs only when asked for")
+    p.add_argument("--generator", default="ollama",
+                   choices=["ollama", "anthropic", "openai"],
+                   help="LLM used by E8")
+    p.add_argument("--llm-model", default=None,
+                   help="model name for E8, e.g. llama3.2 or qwen2.5:3b")
+    p.add_argument("--llm-docs", type=int, default=12,
+                   help="documents in E8")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="results")
     args = p.parse_args()
@@ -745,6 +812,7 @@ def main():
     shared, scale, scale_raw = [], [], []
     proof_rows, proof = [], []
     isolation = None
+    llm_rows = []
 
     def progress(message):
         print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr,
@@ -787,6 +855,16 @@ def main():
                     proof_rows += sub
                     proof.append(summarize_proof(mode, planted, sub,
                                                  kept_ok))
+        if "e8" in only:
+            from forgetmerag.llm import make_generator
+            generator = make_generator(args.generator, args.llm_model)
+            progress(f"E8 warm-up: loading {generator.name} (can take a "
+                     "minute)")
+            generator("warm-up", ["warm-up"])   # cold load not timed
+            for mode in MODES:
+                progress(f"E8 real LLM ({generator.name}): {mode}")
+                llm_rows.append(experiment_llm(args, mode, workdir,
+                                               args.seed, generator))
         if "e4" in only:
             progress("E4 isolation")
             isolation = experiment_isolation(args, workdir, args.seed)
@@ -823,12 +901,13 @@ def main():
               [isolation] if isolation else [])
     write_csv(os.path.join(args.out, "shared_document.csv"), shared)
     write_csv(os.path.join(args.out, "scale_summary.csv"), scale)
+    write_csv(os.path.join(args.out, "llm_answers.csv"), llm_rows)
     write_csv(os.path.join(args.out, "proof_of_deletion.csv"), proof)
     write_csv(os.path.join(args.out, "proof_per_document.csv"), proof_rows)
     write_csv(os.path.join(args.out, "scale_latency_raw.csv"), scale_raw)
 
     md = render_markdown(args, summary, by_size, reuse, crash, isolation,
-                         shared, scale, proof)
+                         shared, scale, proof, llm_rows)
     name = "summary.md" if only >= set(ALL_EXPERIMENTS) else \
         f"summary_{'_'.join(sorted(only))}.md"
     with open(os.path.join(args.out, name), "w", encoding="utf-8") as f:
@@ -878,7 +957,7 @@ def shared_table(shared):
 
 
 def render_markdown(args, summary, by_size, reuse, crash, isolation,
-                    shared=(), scale=(), proof=()):
+                    shared=(), scale=(), proof=(), llm_rows=()):
     s = {r["mode"]: r for r in summary}
     lines = [
         "# ForgetMeRAG evaluation results", "",
@@ -1015,6 +1094,24 @@ def render_markdown(args, summary, by_size, reuse, crash, isolation,
                        "survivors retrievable", "scrub ms (whole batch)",
                        "note"]), "",
             ]
+    if llm_rows:
+        lines += [
+            "## E8 - Q1 with a real LLM: do deleted facts appear in "
+            "generated answers?", "",
+            "Each owner asks the LLM for their document's secret. Half the "
+            "documents are deleted, then the owner asks again: the same "
+            "question (can be served from the answer cache) and a reworded "
+            "question (fresh retrieval + LLM call).", "",
+            table(llm_rows, ["mode", "generator", "documents", "deleted",
+                             "llm_answers_secret_before",
+                             "leak_same_question_after",
+                             "leak_reworded_question_after",
+                             "kept_docs_still_answered", "llm_call_ms_p50"],
+                  ["strategy", "LLM", "docs", "deleted",
+                   "LLM gives secret before", "leak: same question after",
+                   "leak: reworded question after",
+                   "kept docs still answered", "LLM call p50 ms"]), "",
+        ]
     if shared:
         lines += [
             "## E5 - Shared document: what each collaborator's RAG returns",

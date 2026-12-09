@@ -1,0 +1,4 @@
+mode,generator,documents,deleted,llm_answers_secret_before,leak_same_question_after,leak_reworded_question_after,kept_docs_still_answered,llm_call_ms_p50,llm_calls
+naive,ollama:llama3.2,12,6,1,1,0,0.8333333333333334,3357.986000002711,24
+metadata,ollama:llama3.2,12,6,0.9166666666666666,1,0,0.8333333333333334,3088.866100006271,24
+forgetmerag,ollama:llama3.2,12,6,0.9166666666666666,0,0,0.8333333333333334,3155.396650006878,30

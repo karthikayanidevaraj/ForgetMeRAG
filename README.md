@@ -16,8 +16,9 @@ shared documents available to the collaborators who still have access.
 | `forgetmerag/vector_backends.py` | ChromaDB backend, plus an in-memory store with the same API for tests |
 | `forgetmerag/audit.py` | Content-based deletion certificate: proves deletion from the content itself, not from metadata |
 | `forgetmerag/scrub.py` | Batch physical scrub of ChromaDB's operation log and free pages |
+| `forgetmerag/llm.py` | Real LLM answer step: Ollama (local), Claude or OpenAI |
 | `forgetmerag/embeddings.py` | Deterministic hashing embedder (default) and optional sentence-transformers |
-| `tests/` | pytest suite: 27 tests, run against both backends when ChromaDB is installed (53 runs) |
+| `tests/` | pytest suite: 29 tests, run against both backends when ChromaDB is installed (53 runs) |
 | `experiments/run_evaluation.py` | Evaluation for proposal questions Q1–Q3 plus three extra experiments |
 | `database.py`, `vector_store.py`, `deletion.py`, `test_*.py`, `benchmark.py` | Original prototype, left unchanged for comparison |
 
@@ -306,6 +307,46 @@ explanation is that the index file is written from a preallocated buffer
 whose unused slots can hold stale memory. Removing that too would mean
 rebuilding the index, i.e. copying the live records into a fresh collection
 and dropping the old one. We list it as a limitation.
+
+### Real LLM (E8)
+
+The answer step takes any LLM: `ForgetMeRAG(generator=make_generator(
+"ollama"))` (or `"anthropic"` / `"openai"`, see `forgetmerag/llm.py`). The
+default stand-in generator just picks the context sentences that share the
+most words with the question, which keeps the other experiments fast and
+reproducible. E8 asks a real LLM about each document's secret, deletes half
+the documents, then asks again. It asks once with the same question, which
+the answer cache can serve, and once with a reworded question, which needs a
+fresh retrieval and LLM call.
+
+```bash
+# one-time: install Ollama from https://ollama.com, then
+ollama pull llama3.2
+python -m forgetmerag.llm ollama                      # check the setup
+python experiments/run_evaluation.py --only e8         # about 5 minutes
+```
+
+**Result** (llama3.2 via Ollama on a Windows laptop, ChromaDB, 12 documents,
+6 deleted):
+
+| strategy | LLM gives secret before | leak: same question after | leak: reworded question after | kept docs still answered |
+|---|---|---|---|---|
+| naive | 100% | **100%** | 0% | 83% |
+| metadata | 92% | **100%** | 0% | 83% |
+| ForgetMeRAG | 92% | **0%** | 0% | 83% |
+
+With a real LLM, both baselines kept giving the deleted secret to every
+repeated question, because it came from the answer cache. ForgetMeRAG never
+did. Reworded questions leaked in no strategy: permission filtering stops
+orphaned vectors from reaching the LLM, which answers "I don't know". So in
+this pipeline, deleted facts reach generated answers through the **cache**,
+not the vector store. The 83–92% are the LLM's own accuracy and are the same
+for all strategies. A median LLM call took about 3.1 s.
+
+Privacy note: with a hosted API (Claude, OpenAI), retrieved chunks are sent
+to a third party, and those copies are outside the deletion's reach. A local
+model keeps the whole pipeline inside the system that ForgetMeRAG can
+delete from.
 
 ### Other findings (90 documents)
 
