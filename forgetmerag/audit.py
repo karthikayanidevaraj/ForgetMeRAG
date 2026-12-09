@@ -94,12 +94,62 @@ def _live_content(rag, exclude):
     return sh, tokens
 
 
+def _identifiers(tokens):
+    """Tokens that look like codes or ids (letters and digits)."""
+    return {t for t in tokens if len(t) >= 6
+            and any(c.isdigit() for c in t) and any(c.isalpha() for c in t)}
+
+
+def find_copies(rag, fp, min_overlap=0.5):
+    """Other live documents that contain this document's content.
+
+    kind = "duplicate"       (>= 90% of its text, e.g. 'paper (1).pdf')
+           "near-duplicate"  (>= min_overlap, e.g. one sentence edited)
+           "quotes it"       (shares an identifier such as a code or id,
+                              or some text, below the near-duplicate level)
+    Boilerplate shared by many documents stays below min_overlap and is not
+    reported unless an identifier is shared too.
+    """
+    ids = _identifiers(fp.tokens)
+    copies = []
+    rows = rag.conn.execute(
+        "SELECT document_id, owner_id, content FROM documents "
+        "WHERE status = 'active' AND document_id != ?",
+        (fp.document_id,)).fetchall()
+    for doc, owner, content in rows:
+        doc_shingles = shingles(content)
+        for sentence in SENTENCE_RE.split(content):
+            doc_shingles |= shingles(sentence)
+        overlap = (len(fp.shingles & doc_shingles) / len(fp.shingles)
+                   if fp.shingles else 0.0)
+        shared_ids = len(ids & set(tokenize(content)))
+        if overlap >= 0.9:
+            kind = "duplicate"
+        elif overlap >= min_overlap:
+            kind = "near-duplicate"
+        elif shared_ids:
+            kind = "quotes it"
+        else:
+            continue
+        copies.append({"document_id": doc, "owner_id": owner,
+                       "kind": kind, "overlap": round(overlap, 3),
+                       "shared_identifiers": shared_ids})
+    return sorted(copies, key=lambda c: -c["overlap"])
+
+
 def certify(rag, fp, disk_paths=()):
     """Return a certificate dict. residue_* counts must all be 0."""
     live_shingles, live_tokens = _live_content(rag, fp.document_id)
     unique = fp.shingles - live_shingles
     shared = fp.shingles & live_shingles
-    unique_tokens = {t for t in fp.tokens - live_tokens if len(t) >= 6}
+    # Disk needles must not match by chance: identifier-like tokens (letters
+    # AND digits, e.g. codes, ids) and whole unique sentences. Plain words
+    # ("deletion") can legitimately appear in schema or table names.
+    schema_tokens = set()
+    for (sql,) in rag.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"):
+        schema_tokens |= set(tokenize(sql))
+    unique_tokens = _identifiers(fp.tokens - live_tokens - schema_tokens)
     unique_sentences = [s for s in fp.sentences if shingles(s) & unique]
 
     def has_unique(text):
@@ -110,6 +160,10 @@ def certify(rag, fp, disk_paths=()):
         "fingerprint_shingles": len(fp.shingles),
         "unique_shingles": len(unique),
         "shared_shingles_kept_in_live_docs": len(shared),
+        # The same content in documents that still exist. Not residue (they
+        # are separate documents, maybe someone else's), but reported so
+        # nobody believes the content is gone when a copy remains.
+        "copies_elsewhere": find_copies(rag, fp),
         "residue_sql": {},
     }
 
@@ -162,7 +216,9 @@ def certify(rag, fp, disk_paths=()):
 
     # e. raw bytes on disk
     disk = {}
-    needles = [t.encode() for t in unique_tokens]
+    needles = [t.encode() for t in unique_tokens] + [
+        s.encode() for s in unique_sentences if len(s) >= 30]
+    # Tokens are matched case-insensitively against the raw bytes.
     for path in disk_paths:
         files = []
         if os.path.isdir(path):
@@ -176,10 +232,11 @@ def certify(rag, fp, disk_paths=()):
                     data = handle.read()
             except OSError:
                 continue
-            found = sum(1 for n in needles if n in data)
+            lowered = data.lower()
+            found = sum(1 for n in needles if n.lower() in lowered)
             if found:
                 disk[os.path.basename(f)] = found
-    cert["unique_tokens_checked_on_disk"] = len(needles) if disk_paths else 0
+    cert["disk_needles_checked"] = len(needles) if disk_paths else 0
     cert["residue_disk"] = disk
     cert["residue_disk_tokens"] = sum(disk.values())
 

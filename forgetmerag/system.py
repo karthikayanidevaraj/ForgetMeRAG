@@ -15,6 +15,19 @@ One class, three deletion strategies (set with `mode`):
 Baselines use SQLite's plain INTEGER PRIMARY KEY (ids can be reused after a
 delete, like the original prototype). ForgetMeRAG uses AUTOINCREMENT so a
 deleted document's id is never handed to a new document.
+
+Public API (ForgetMeRAG mode)
+  users and sharing   add_user, share, transfer_ownership, role,
+                      authorized_documents
+  RAG                 ingest, search, answer, update_document
+  deletion            revoke_access         (type 1: one collaborator)
+                      delete_user_data      (type 2: right to erasure)
+                      delete_document       (type 3: global, owner only;
+                                             certify=True for the content
+                                             proof in audit.py)
+  reliability         recover (finish crashed deletions/updates),
+                      find_orphan_vectors, deletion_log
+  physical            physical_scrub (batch clean-up of Chroma's files)
 """
 
 import hashlib
@@ -28,6 +41,9 @@ from .embeddings import HashingEmbedder, tokenize
 from .vector_backends import InMemoryCollection
 
 MODES = ("naive", "metadata", "forgetmerag")
+# ForgetMeRAG features that can be switched off one at a time (ablation).
+FEATURES = ("cache_invalidation", "content_certificate", "write_ahead_log",
+            "retrieval_check", "permanent_ids", "secure_delete")
 ROLES = ("owner", "editor", "viewer")
 
 CAN_EDIT = ("owner", "editor")
@@ -60,13 +76,21 @@ def split_into_chunks(text, chunk_size=40):
     return chunks
 
 
+STOPWORDS = {
+    "the", "and", "for", "are", "was", "what", "which", "who", "how", "does",
+    "did", "this", "that", "with", "from", "about", "tell", "use", "uses",
+    "have", "has", "its", "you", "your", "our", "can", "any", "all",
+}
+
+
 def extractive_generator(question, contexts, max_sentences=2):
     """A tiny offline 'LLM': returns the context sentences that best match.
 
     It is deliberately simple so experiments are deterministic. Swap in a real
     LLM by passing generator=callable(question, contexts) -> str.
     """
-    q_tokens = set(tokenize(question))
+    q_tokens = {t for t in tokenize(question)
+                if len(t) > 2 and t not in STOPWORDS}
     scored = []
     for context in contexts:
         for sentence in SENTENCE_RE.split(context):
@@ -81,10 +105,15 @@ def extractive_generator(question, contexts, max_sentences=2):
 
 class ForgetMeRAG:
     def __init__(self, db_path=":memory:", collection=None, embedder=None,
-                 mode="forgetmerag", chunk_size=40, generator=None):
+                 mode="forgetmerag", chunk_size=40, generator=None,
+                 disable=()):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
+        unknown = set(disable) - set(FEATURES)
+        if unknown:
+            raise ValueError(f"unknown features {unknown}; use {FEATURES}")
         self.mode = mode
+        self.disabled = frozenset(disable)
         self.chunk_size = chunk_size
         self.collection = collection or InMemoryCollection()
         self.embedder = embedder or HashingEmbedder()
@@ -96,7 +125,7 @@ class ForgetMeRAG:
         # Chroma persistence directory here to include it.
         self.disk_paths = [db_path] if db_path != ":memory:" else []
         self.conn = sqlite3.connect(db_path)
-        if self.tracks_lineage:
+        if self.uses("secure_delete"):
             # Overwrite deleted rows with zeros instead of leaving them in
             # free pages of the database file.
             self.conn.execute("PRAGMA secure_delete = ON")
@@ -107,10 +136,14 @@ class ForgetMeRAG:
     def tracks_lineage(self):
         return self.mode == "forgetmerag"
 
+    def uses(self, feature):
+        """True when running ForgetMeRAG with this feature switched on."""
+        return self.tracks_lineage and feature not in self.disabled
+
     def _create_schema(self):
         pk = (
             "INTEGER PRIMARY KEY AUTOINCREMENT"
-            if self.tracks_lineage else "INTEGER PRIMARY KEY"
+            if self.uses("permanent_ids") else "INTEGER PRIMARY KEY"
         )
         self.conn.executescript(f"""
             CREATE TABLE IF NOT EXISTS users (
@@ -351,7 +384,7 @@ class ForgetMeRAG:
         kept = []
         for hit in hits:
             ok = hit["document_id"] in allowed
-            if ok and self.tracks_lineage:
+            if ok and self.uses("retrieval_check"):
                 row = self._one("""
                     SELECT 1 FROM lineage l JOIN documents d
                       ON d.document_id = l.document_id
@@ -388,7 +421,7 @@ class ForgetMeRAG:
         return {"answer": text, "cached": False, "sources": hits}
 
     def _cache_entry_valid(self, user_id, cache_id):
-        if not self.tracks_lineage:
+        if not self.uses("cache_invalidation"):
             return True  # baselines trust their cache
         allowed = set(self.authorized_documents(user_id))
         sources = {r[0] for r in self.conn.execute(
@@ -397,6 +430,8 @@ class ForgetMeRAG:
         return sources <= allowed
 
     def _purge_cache(self, document_id, user_id=None):
+        if not self.uses("cache_invalidation"):
+            return 0
         sql = """
             SELECT DISTINCT s.cache_id FROM answer_sources s
             JOIN answer_cache c ON c.cache_id = s.cache_id
@@ -459,6 +494,12 @@ class ForgetMeRAG:
         """, (kind, actor_id, document_id, target_user_id,
               json.dumps(plan or {}), time.time()))
         return cur.lastrowid
+
+    def _unlog(self, request_id):
+        """Ablation only: mark a request so recover() will not pick it up,
+        as if there were no write-ahead log."""
+        self.conn.execute("UPDATE deletion_log SET status = 'unlogged' "
+                          "WHERE request_id = ?", (request_id,))
 
     def _log_finish(self, request_id, report):
         self.conn.execute("""
@@ -550,7 +591,13 @@ class ForgetMeRAG:
             (document_id,)).fetchall()]
 
     # ---------------------------------- deletion type 3: global deletion
-    def delete_document(self, actor_id, document_id, certify=False):
+    def find_copies(self, document_id):
+        """Other documents that contain this one's content (duplicates under
+        another name, near-duplicates, or documents quoting it)."""
+        return audit.find_copies(self, audit.capture(self, document_id))
+
+    def delete_document(self, actor_id, document_id, certify=False,
+                        include_my_copies=False):
         """Owner permanently deletes a (possibly shared) document.
 
         certify=True additionally produces a content-based deletion
@@ -563,7 +610,27 @@ class ForgetMeRAG:
         self._require_role(actor_id, document_id, ("owner",))
         if self.mode != "forgetmerag":
             return self._baseline_delete(document_id)
-        if certify:
+        if include_my_copies:
+            # Duplicates and near-duplicates that the same owner uploaded
+            # under other names go too. Other people's copies are reported
+            # by the certificate but never deleted: they are not ours.
+            mine = [c["document_id"] for c in self.find_copies(document_id)
+                    if c["owner_id"] == actor_id
+                    and c["kind"] in ("duplicate", "near-duplicate")]
+            report = self.delete_document(actor_id, document_id, certify)
+            report["also_deleted_copies"] = [
+                {"document_id": d,
+                 "verified": self.delete_document(actor_id, d,
+                                                  certify)["verified"]}
+                for d in mine]
+            report["verified"] = report["verified"] and all(
+                c["verified"] for c in report["also_deleted_copies"])
+            if certify and "certificate" in report:
+                report["certificate"]["copies_elsewhere"] = [
+                    c for c in report["certificate"]["copies_elsewhere"]
+                    if c["document_id"] not in mine]
+            return report
+        if certify and self.uses("content_certificate"):
             fingerprint = audit.capture(self, document_id)
             report = self.delete_document(actor_id, document_id)
             return self._certify(report, fingerprint)
@@ -579,9 +646,12 @@ class ForgetMeRAG:
         # before touching either store.
         request_id = self._log_start("global", actor_id, document_id,
                                      plan=plan)
-        self.conn.execute(
-            "UPDATE documents SET status = 'deleting' WHERE document_id = ?",
-            (document_id,))
+        if self.uses("write_ahead_log"):
+            self.conn.execute(
+                "UPDATE documents SET status = 'deleting' "
+                "WHERE document_id = ?", (document_id,))
+        else:
+            self._unlog(request_id)   # ablation: nothing to recover from
         self.conn.commit()
         self._checkpoint("after_mark")
         return self._execute_global_deletion(request_id, probes)
@@ -771,6 +841,8 @@ class ForgetMeRAG:
             "update", actor_id, document_id,
             plan={"old_version": old_version, "new_version": new_version,
                   "old_vector_ids": old_vectors})
+        if not self.uses("write_ahead_log"):
+            self._unlog(request_id)
         # Index the new version first so the document never disappears from
         # search, then switch current_version atomically.
         self._index(document_id, new_version, new_content, actor_id)

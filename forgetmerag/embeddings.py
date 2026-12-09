@@ -5,9 +5,10 @@ experiments are reproducible on any machine. It captures lexical overlap, which
 is exactly what canary-based leakage tests need (a query containing a canary
 identifier should retrieve the chunk that contains it).
 
-SentenceTransformerEmbedder is optional and gives real semantic embeddings if
-`sentence-transformers` is installed. Use it to check that results hold with a
-real embedding model.
+MiniLMEmbedder ("minilm") gives real semantic embeddings (all-MiniLM-L6-v2)
+through ChromaDB's bundled ONNX runtime, with no PyTorch needed.
+SentenceTransformerEmbedder ("st") is the same model via
+sentence-transformers, if that is installed and working.
 """
 
 import hashlib
@@ -47,6 +48,7 @@ class SentenceTransformerEmbedder:
     def __init__(self, model_name="all-MiniLM-L6-v2"):
         from sentence_transformers import SentenceTransformer
 
+        # First use downloads the model (about 90 MB), then it is cached.
         self.model = SentenceTransformer(model_name)
 
     def __call__(self, texts):
@@ -55,9 +57,50 @@ class SentenceTransformerEmbedder:
         ).tolist()
 
 
+class MiniLMEmbedder:
+    """all-MiniLM-L6-v2 via ChromaDB's bundled ONNX runtime: the same model
+    as sentence-transformers' default, without PyTorch. The first use
+    downloads the model (about 80 MB) into Chroma's cache."""
+
+    name = "minilm-onnx"
+
+    def __init__(self):
+        try:
+            from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+            self.model = ONNXMiniLM_L6_V2()
+        except ImportError:
+            from chromadb.utils.embedding_functions import \
+                DefaultEmbeddingFunction
+            self.model = DefaultEmbeddingFunction()
+
+    def __call__(self, texts):
+        vectors = self.model(list(texts))
+        return [[float(x) for x in v] for v in vectors]
+
+
+_LOADED = {}
+
+
 def make_embedder(kind="hashing"):
     if kind == "hashing":
         return HashingEmbedder()
     if kind in ("st", "sentence-transformers"):
-        return SentenceTransformerEmbedder()
+        # Load the neural model once and share it: experiments create
+        # hundreds of systems.
+        if "st" not in _LOADED:
+            try:
+                _LOADED["st"] = SentenceTransformerEmbedder()
+            except ImportError as error:
+                raise RuntimeError(
+                    "Semantic embeddings need the sentence-transformers "
+                    "package: pip install sentence-transformers") from error
+        return _LOADED["st"]
+    if kind in ("minilm", "onnx"):
+        if "minilm" not in _LOADED:
+            try:
+                _LOADED["minilm"] = MiniLMEmbedder()
+            except ImportError as error:
+                raise RuntimeError("The minilm embedder needs chromadb "
+                                   "installed") from error
+        return _LOADED["minilm"]
     raise ValueError(f"Unknown embedder: {kind}")

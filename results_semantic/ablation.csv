@@ -1,0 +1,9 @@
+variant,disabled,cache_after_delete,cache_after_leave,hidden_copy,stale_update,crashed_delete,lost_vector_delete,bytes_on_disk
+full ForgetMeRAG,-,0,0,0,0,0,0,0
+without cache invalidation,cache_invalidation,1,1,0,0,0,0,0
+without content certificate,content_certificate,0,0,1,0,0,0,0
+without write-ahead log,write_ahead_log,0,0,0,0,1,0,0
+without retrieval check,retrieval_check,0,0,0,1,0,0,0
+without permanent ids,permanent_ids,0,0,0,0,0,0,0
+without secure delete,secure_delete,0,0,0,0,0,0,1
+without permanent ids and retrieval check,permanent_ids+retrieval_check,0,0,0,1,0,0.9,0

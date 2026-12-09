@@ -1,0 +1,13 @@
+case,strategy,alice_still_gets_secret,copy_reported,other_owners_copy_kept
+"same text, another name (mine)",naive,1,,
+"same text, another name (mine)",metadata,1,,
+"same text, another name (mine)",forgetmerag,1,1,
+"same text, another name (mine)",forgetmerag + delete my copies,0,1,
+"one sentence changed, another name (mine)",naive,1,,
+"one sentence changed, another name (mine)",metadata,1,,
+"one sentence changed, another name (mine)",forgetmerag,1,1,
+"one sentence changed, another name (mine)",forgetmerag + delete my copies,0,1,
+secret quoted in another user's document,naive,0,,1
+secret quoted in another user's document,metadata,0,,1
+secret quoted in another user's document,forgetmerag,0,1,1
+secret quoted in another user's document,forgetmerag + delete my copies,0,1,1

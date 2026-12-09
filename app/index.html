@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForgetMeRAG live demo</title>
+<style>
+  :root {
+    --page: #eef1f4;
+    --surface: #ffffff;
+    --ink: #1b2230;
+    --muted: #5d6675;
+    --line: #d5dbe3;
+    --live: #2f5bd3;
+    --residue: #c8322b;
+    --residue-soft: #fbe6e4;
+    --clean: #1e7f4f;
+    --clean-soft: #e1f2e8;
+    --head: "Bahnschrift", "DIN Alternate", "Arial Narrow", system-ui, sans-serif;
+    --body: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 17px/1.45 var(--body); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  :focus-visible { outline: 3px solid var(--live); outline-offset: 2px; }
+
+  header { display: flex; flex-wrap: wrap; align-items: center;
+           gap: 12px 24px; padding: 22px 32px; background: var(--surface);
+           border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font: 600 34px/1 var(--head); }
+  header p { margin: 6px 0 0; color: var(--muted); }
+  .modes { display: flex; margin-left: auto; border: 1px solid var(--line);
+           border-radius: 8px; overflow: hidden; }
+  .modes button { border: 0; background: var(--surface);
+                  padding: 10px 18px; }
+  .modes button + button { border-left: 1px solid var(--line); }
+  .modes button[aria-pressed="true"] { background: var(--ink); color: #fff; }
+  .btn { border: 1px solid var(--line); background: var(--surface);
+         border-radius: 8px; padding: 9px 16px; }
+  .btn:hover { border-color: var(--muted); }
+  .btn:disabled { opacity: 0.4; cursor: default; }
+  .btn.primary { background: var(--live); border-color: var(--live);
+                 color: #fff; }
+  .btn.danger { background: var(--residue); border-color: var(--residue);
+                color: #fff; }
+
+  main { padding: 24px 32px 40px; display: grid; gap: 24px;
+         max-width: 1400px; }
+  section { background: var(--surface); border: 1px solid var(--line);
+            border-radius: 12px; padding: 22px 24px; }
+  h2 { font: 600 22px/1.2 var(--head); margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 16px; font-size: 15px; }
+
+  .people { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 18px; }
+  .person { border-left: 4px solid var(--line); padding-left: 14px; }
+  .person h3 { margin: 0; font: 600 22px/1.2 var(--head); }
+  .role { color: var(--muted); font-size: 15px; margin: 2px 0 10px; }
+  .answer { margin-top: 12px; min-height: 3.2em; }
+  .answer.stale { opacity: 0.4; }
+  .how { display: block; color: var(--muted); font-size: 13px; }
+  .secret { background: var(--residue-soft); color: var(--residue);
+            font-weight: 600; padding: 0 5px; border-radius: 4px;
+            white-space: nowrap; }
+
+  .split { display: grid; grid-template-columns: minmax(0, 1.3fr)
+           minmax(0, 1fr); gap: 24px; align-items: start; }
+  .lineage { display: grid; grid-template-columns: 150px 1fr; gap: 10px 14px;
+             align-items: center; margin: 6px 0 20px; }
+  .store { color: var(--muted); font-size: 15px; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+           min-height: 24px; }
+  .tile { width: 24px; height: 24px; border-radius: 5px;
+          background: var(--live); }
+  .tile.residue { background: var(--residue); }
+  .tile.empty { background: transparent; border: 2px dashed var(--line); }
+  .n { font-size: 14px; color: var(--muted); margin-left: 6px; }
+  .n.bad { color: var(--residue); font-weight: 600; }
+  .steps { display: flex; flex-wrap: wrap; gap: 10px; }
+  .verdict { display: inline-block; font-weight: 600; padding: 3px 12px;
+             border-radius: 999px; margin-left: 10px; font-size: 15px;
+             vertical-align: middle; }
+  .ok { background: var(--clean-soft); color: var(--clean); }
+  .bad { background: var(--residue-soft); color: var(--residue); }
+  .drain .tile.empty { animation: drain 900ms ease-out both; }
+  @keyframes drain {
+    from { background: var(--live); border-color: var(--live); }
+    to { background: transparent; border-color: var(--line); }
+  }
+
+  .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .check { border: 1px solid var(--line); border-radius: 10px;
+           padding: 14px; color: var(--muted); font-size: 15px; }
+  .check strong { display: block; font: 600 22px/1.2 var(--head);
+                  color: var(--ink); margin-top: 4px; }
+  .check strong.good { color: var(--clean); }
+  .check strong.poor { color: var(--residue); }
+  .found { margin: 14px 0 0; font-size: 15px; }
+  .attack { margin-top: 22px; padding-top: 18px;
+            border-top: 1px solid var(--line); }
+  .attack p { margin: 10px 0 0; }
+  .placeholder { color: var(--muted); }
+
+  #toast { position: fixed; left: 50%; bottom: 24px;
+           transform: translateX(-50%); background: var(--ink); color: #fff;
+           padding: 10px 16px; border-radius: 8px; display: none; }
+  #toast.show { display: block; }
+  @media (max-width: 1000px) {
+    .people { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .drain .tile.empty { animation: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ForgetMeRAG</h1>
+    <p>Delete a shared document from a RAG system, and prove it is gone.</p>
+  </div>
+  <div class="modes" role="group" aria-label="How deletion works">
+    <button data-mode="naive">Regular deletion</button>
+    <button data-mode="forgetmerag">ForgetMeRAG</button>
+  </div>
+  <button class="btn" id="restart">Start over</button>
+</header>
+
+<main>
+  <section aria-labelledby="people-h">
+    <h2 id="people-h">Everyone asks: “What is the experiment codename?”</h2>
+    <p class="sub">Alice owns the research paper and shares it with Bob and
+      Carol. Dave has no access.</p>
+    <div class="people" id="people"></div>
+  </section>
+
+  <div class="split">
+    <section aria-labelledby="doc-h">
+      <div id="doc"></div>
+    </section>
+    <section aria-labelledby="gone-h">
+      <h2 id="gone-h">Is it really gone?</h2>
+      <p class="sub">Checked two ways after Alice deletes the paper.</p>
+      <div id="proof"></div>
+      <div class="attack">
+        <button class="btn" id="attack">Attacker searches the vector
+          store</button>
+        <p id="attack-result" class="placeholder">Searches every stored
+          vector directly, with no permission checks.</p>
+      </div>
+    </section>
+  </div>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const QUESTION = "What is the experiment codename?";
+const ROLE = {Alice: "Owner", Bob: "Editor", Carol: "Viewer",
+              Dave: "No access"};
+let state = null, answers = {}, justDeleted = false, carolLeft = false;
+let stepNote = "";
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const mark = (t) => esc(t).replace(/\b[A-Z]{3,}-\d{3,}\b/g,
+  (m) => `<span class="secret">${m}</span>`);
+
+async function call(action, body = {}) {
+  if (!["ask", "attack"].includes(action))
+    Object.values(answers).forEach((a) => { a.stale = true; });
+  const res = await fetch(`/api/${action}`, {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)});
+  const data = await res.json();
+  if (data.state) state = data.state;
+  if (data.error) toast(data.error);
+  render();
+  return data.result;
+}
+
+function toast(text) {
+  const t = $("toast");
+  t.textContent = text; t.classList.add("show");
+  clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove("show"),
+                                        4000);
+}
+
+function tiles(n, kind = "") {
+  if (!n) return `<span class="tile empty"></span><span class="n">none</span>`;
+  return Array.from({length: Math.min(n, 20)},
+    () => `<span class="tile ${kind}"></span>`).join("") +
+    `<span class="n ${kind ? "bad" : ""}">${n}</span>`;
+}
+
+function renderPeople() {
+  $("people").innerHTML = ["Alice", "Bob", "Carol", "Dave"].map((p) => {
+    const a = answers[p];
+    const role = p === "Carol" && carolLeft ? "Left the paper" : ROLE[p];
+    return `<div class="person"><h3>${p}</h3>
+      <div class="role">${role}</div>
+      <button class="btn primary" data-ask="${p}">Ask</button>
+      <div class="answer ${a && a.stale ? "stale" : ""}">${a ? mark(a.answer)
+        + `<span class="how">${a.stale ? "Before the last change. Ask again."
+        : a.cached ? "From the answer cache" : "From retrieval"}</span>`
+        : ""}</div></div>`;
+  }).join("");
+  document.querySelectorAll("[data-ask]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const r = await call("ask", {who: b.dataset.ask, question: QUESTION});
+      if (r) { answers[b.dataset.ask] = r; render(); }
+    }));
+}
+
+function renderDoc() {
+  const paper = state.docs.find((d) => d.title === "Research paper");
+  const gone = state.deleted.find((d) => d.title === "Research paper");
+  let html = `<h2 id="doc-h">Research paper`;
+  if (paper) {
+    html += `</h2><p class="sub">Everything the system derived from it.</p>
+      <div class="lineage">
+        <span class="store">Chunks</span><div class="tiles">
+          ${tiles(paper.chunks)}</div>
+        <span class="store">Vectors</span><div class="tiles">
+          ${tiles(paper.vectors)}</div>
+        <span class="store">Cached answers</span><div class="tiles">
+          ${tiles(paper.cached)}</div>
+      </div>
+      <div class="steps">
+        <button class="btn" id="leave" ${carolLeft ? "disabled" : ""}>
+          1. Carol leaves</button>
+        <button class="btn" id="editor-delete">2. Bob (editor) tries to
+          delete it</button>
+        <button class="btn" id="plant">3. Hide a copy (bug)</button>
+        <button class="btn danger" id="delete">4. Alice deletes it</button>
+      </div>${stepNote ? `<p class="found">${stepNote}</p>` : ""}`;
+  } else if (gone) {
+    const clean = gone.application_clean;
+    html += `<span class="verdict ${clean ? "ok" : "bad"}">${clean ?
+      "Nothing left" : "Still recoverable"}</span></h2>
+      <p class="sub">Deleted. What is still in the system:</p>
+      <div class="lineage ${justDeleted ? "drain" : ""}">
+        <span class="store">Chunks</span><div class="tiles">
+          ${tiles(gone.chunks, "residue")}</div>
+        <span class="store">Vectors</span><div class="tiles">
+          ${tiles(gone.vectors, "residue")}</div>
+        <span class="store">Cached answers</span><div class="tiles">
+          ${tiles(gone.cached, "residue")}</div>
+      </div>
+      <p class="sub">Now ask again as Alice, Bob and Carol.</p>`;
+  }
+  $("doc").innerHTML = html;
+  const on = (id, f) => { const el = $(id); if (el) el.onclick = f; };
+  on("leave", async () => {
+    await call("revoke", {actor: "Carol", doc: paper.id, target: "Carol"});
+    carolLeft = true;
+    stepNote = "Carol's access and her cached answers were removed. The "
+      + "paper stays for Alice and Bob.";
+    render();
+  });
+  on("editor-delete", async () => {
+    const res = await fetch("/api/delete", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({actor: "Bob", doc: paper.id})});
+    const data = await res.json();
+    if (data.state) state = data.state;
+    stepNote = data.error ? `<span class="verdict bad" style="margin:0 8px 0
+      0">Refused</span>${esc(data.error)} The paper stays for everyone.`
+      : "Deleted.";
+    render();
+  });
+  on("plant", async () => {
+    await call("plant", {doc: paper.id});
+    stepNote = "A bug stored a copy of the codename chunk under another "
+      + "document's label. Label-based checks will not see it.";
+    render();
+  });
+  on("delete", async () => {
+    justDeleted = true; stepNote = "";
+    await call("delete", {actor: "Alice", doc: paper.id});
+    setTimeout(() => { justDeleted = false; }, 1000);
+  });
+}
+
+function renderProof() {
+  const c = state.certificate;
+  if (!c) {
+    $("proof").innerHTML = `<div class="checks">
+      <div class="check">Checking the labels<strong>Not deleted
+        yet</strong></div>
+      <div class="check">Checking the content<strong>Not deleted
+        yet</strong></div></div>`;
+    return;
+  }
+  const a = c.after, b = c.before;
+  const found = [];
+  if (b && b.residue_vectors_by_text) found.push(
+    `ForgetMeRAG found <b>${b.residue_vectors_by_text} hidden
+     cop${b.residue_vectors_by_text === 1 ? "y" : "ies"}</b> the labels
+     missed, removed ${b.residue_vectors_by_text === 1 ? "it" : "them"}, and
+     checked again.`);
+  if (!a.verified_application) {
+    const left = [];
+    if (a.residue_vectors_by_text) left.push(`${a.residue_vectors_by_text}
+      vector(s) with its text`);
+    if (a.residue_sql.answer_cache) left.push(`${a.residue_sql.answer_cache}
+      cached answer(s)`);
+    if (a.residue_retrieval_hits) left.push(`search still returns it`);
+    found.push(`Still in the system: ${left.join(", ") || "traces"}.`);
+  }
+  $("proof").innerHTML = `<div class="checks">
+      <div class="check">Checking the labels<strong class="${c.metadata_clean
+        ? "good" : "poor"}">${c.metadata_clean ? "Says deleted" :
+        "Not deleted"}</strong></div>
+      <div class="check">Checking the content<strong class="${
+        a.verified_application ? "good" : "poor"}">${a.verified_application ?
+        "Deleted" : "Still there"}</strong></div>
+    </div>${found.map((f) => `<p class="found">${f}</p>`).join("")}`;
+}
+
+function render() {
+  if (!state) return;
+  document.querySelectorAll(".modes button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode)));
+  renderPeople(); renderDoc(); renderProof();
+}
+
+async function restart(mode) {
+  answers = {}; carolLeft = false; justDeleted = false; stepNote = "";
+  $("attack-result").className = "placeholder";
+  $("attack-result").textContent = "Searches every stored vector directly, "
+    + "with no permission checks.";
+  await call("reset", {mode});
+}
+document.querySelectorAll(".modes button").forEach((b) =>
+  b.addEventListener("click", () => restart(b.dataset.mode)));
+$("restart").addEventListener("click", () => restart(state.mode));
+$("attack").addEventListener("click", async () => {
+  const hits = await call("attack", {query: "experiment codename"});
+  const leaked = (hits || []).find((h) => h.secrets.length);
+  const el = $("attack-result");
+  el.className = "";
+  el.innerHTML = leaked ? `<span class="verdict bad" style="margin:0">
+    Found it</span> ${mark(leaked.text)}` : `<span class="verdict ok"
+    style="margin:0">Nothing found</span> No stored vector contains the
+    codename.`;
+});
+
+fetch("/api/state").then((r) => r.json()).then((d) => {
+  state = d.state; render();
+});
+</script>
+</body>
+</html>

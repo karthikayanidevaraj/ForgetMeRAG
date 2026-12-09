@@ -1,5 +1,6 @@
 chromadb>=0.5
 numpy
 pytest
+matplotlib        # experiments/make_figures.py
 # Optional: real semantic embeddings (python experiments/run_evaluation.py --embedder st)
 # sentence-transformers

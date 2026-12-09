@@ -22,3 +22,7 @@ chroma_data/
 # Mac and editor files
 .DS_Store
 .vscode/
+
+# Output of "python run_all.py" (quick check)
+results_check/
+figures_check/

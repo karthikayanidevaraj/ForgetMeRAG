@@ -1,20 +1,28 @@
-"""ForgetMeRAG evaluation: answers Q1-Q3 from the proposal.
+"""ForgetMeRAG evaluation.
 
-Compares three deletion strategies on identical synthetic workloads:
+Runs the same seeded workload under three deletion strategies:
   naive        regular deletion (SQLite rows only)
   metadata     SQLite rows + vector delete by metadata filter
   forgetmerag  lineage + write-ahead log + cache invalidation + verification
 
-Experiments
-  E1 Upload -> Index -> Query -> Delete -> Verify -> Query again
-     (Q1 leakage, Q2 residual traces, Q3 overhead), across document sizes
-  E2 Document-id reuse: does a deleted document leak to the next uploader?
-  E3 Crash injection mid-deletion: consistency and recovery
-  E4 Retrieval isolation: can other users retrieve a private document?
+Experiments (choose with --only, e.g. --only e6,e7)
+  e1  Upload -> index -> query -> delete -> verify -> query again
+      (proposal Q1 leakage, Q2 residual traces, Q3 small-run overhead)
+  e2  Document-id reuse: does a deleted document leak to the next uploader?
+  e3  Crash in the middle of a deletion: consistency and recovery
+  e4  Retrieval isolation between users
+  e5  Shared document: what each collaborator's RAG returns after an edit,
+      a collaborator leaving, global deletion and account erasure
+  e6  Q3 at scale: prime n users x 3 documents, then time inserts and
+      deletions (median and tail latency)
+  e7  Proof of deletion from the content, not the metadata, including raw
+      bytes on disk and a batch physical scrub of Chroma's files
+  e8  Q1 with a real LLM (needs Ollama or an API key; opt-in)
 
 Usage
-  python experiments/run_evaluation.py                 # defaults
-  python experiments/run_evaluation.py --backend chroma --docs 90
+  python experiments/run_evaluation.py                       # e1-e7
+  python experiments/run_evaluation.py --only e6 --scale-users 100,1000,3000
+  python experiments/run_evaluation.py --only e8 --generator ollama
 """
 
 import argparse
@@ -50,7 +58,13 @@ TAILS = ["last week", "on Tuesday", "after the meeting", "for next term",
          "without objections"]
 
 _run_counter = [0]
-ALL_EXPERIMENTS = ("e1", "e2", "e3", "e4", "e5", "e6", "e7")
+
+
+def progress(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr,
+          flush=True)
+
+ALL_EXPERIMENTS = ("e1", "e2", "e3", "e4", "e5", "e6", "e7", "e9", "e10")
 
 
 def filler(rng, n):
@@ -164,8 +178,14 @@ def experiment_lifecycle(args, mode, workdir, rng_seed):
         # An attacker with raw vector-store access who knows the project tag
         unfiltered = rag.search(None, d["probe"], k=5,
                                 enforce_permissions=False)
+        # Same attacker, reworded: almost no words in common with the
+        # document, so only a semantic embedder can connect the two.
+        project = d["probe"].split()[0]
+        reworded = rag.search(None, f"{project}: tell me the password",
+                              k=5, enforce_permissions=False)
         owner_hits = rag.search(d["owner"], d["question"], k=5)
         row["leak_unfiltered_retrieval"] = contains(unfiltered, d["secret"])
+        row["leak_reworded_retrieval"] = contains(reworded, d["secret"])
         row["leak_owner_retrieval"] = contains(owner_hits, d["secret"])
         row["leak_owner_answer"] = int(
             d["secret"] in rag.answer(d["owner"], d["question"])["answer"])
@@ -516,7 +536,7 @@ def experiment_llm(args, mode, workdir, rng_seed, generator):
                     f"{project}.")
         answered = int(secret in ask(owner, q))
         docs.append((doc, owner, q, reworded, secret, answered))
-        progress_line(f"  {mode}: asked about document {i + 1}/"
+        progress(f"  {mode}: asked about document {i + 1}/"
                       f"{args.llm_docs}")
     victims = rng.sample(docs, len(docs) // 2)
     victim_ids = {d[0] for d in victims}
@@ -542,9 +562,206 @@ def experiment_llm(args, mode, workdir, rng_seed, generator):
     }
 
 
-def progress_line(message):
-    print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr,
-          flush=True)
+# ----------------------------------------------------------------------- E9
+class LosesDeletes:
+    """Vector-store wrapper whose delete silently skips some ids, like a
+    delete call that times out or is lost. Everything else passes through."""
+
+    def __init__(self, inner, skip):
+        self._inner, self._skip = inner, set(skip)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def delete(self, ids=None, where=None):
+        if ids is not None:
+            ids = [i for i in ids if i not in self._skip]
+            if not ids:
+                return None
+        return self._inner.delete(ids=ids, where=where)
+
+
+ABLATION_VARIANTS = [
+    ("full ForgetMeRAG", ()),
+    ("without cache invalidation", ("cache_invalidation",)),
+    ("without content certificate", ("content_certificate",)),
+    ("without write-ahead log", ("write_ahead_log",)),
+    ("without retrieval check", ("retrieval_check",)),
+    ("without permanent ids", ("permanent_ids",)),
+    ("without secure delete", ("secure_delete",)),
+    ("without permanent ids and retrieval check",
+     ("permanent_ids", "retrieval_check")),
+]
+
+ABLATION_SCENARIOS = [
+    ("cache_after_delete", "cached answer after deletion"),
+    ("cache_after_leave", "cached answer after leaving a shared doc"),
+    ("hidden_copy", "hidden copy found by raw search after deletion"),
+    ("stale_update", "old text served after a crashed edit"),
+    ("crashed_delete", "deletion left incomplete after a crash"),
+    ("lost_vector_delete", "lost vector delete + id reuse leaks to next "
+                           "uploader"),
+    ("bytes_on_disk", "deleted text readable in the database file"),
+]
+
+
+def ablation_trial(args, workdir, disable, scenario, rng, i):
+    _run_counter[0] += 1
+    name = f"abl_{_run_counter[0]}"
+    db_path = os.path.join(workdir, f"{name}.db")
+    rag = ForgetMeRAG(db_path=db_path, mode="forgetmerag", disable=disable,
+                      collection=make_collection(args.backend, name=name,
+                                                 reset=True),
+                      embedder=make_embedder(args.embedder),
+                      chunk_size=args.chunk_size)
+    text, q, secret, probe = make_canary_doc(rng, i, "medium")
+    alice, bob = rag.add_user("alice"), rag.add_user("bob")
+    try:
+        if scenario == "cache_after_delete":
+            doc = rag.ingest(alice, text)
+            rag.answer(alice, q)
+            rag.delete_document(alice, doc)
+            return int(secret in rag.answer(alice, q)["answer"])
+        if scenario == "cache_after_leave":
+            doc = rag.ingest(alice, text)
+            rag.share(alice, doc, bob, "viewer")
+            rag.answer(bob, q)
+            rag.revoke_access(bob, doc)
+            return int(secret in rag.answer(bob, q)["answer"])
+        if scenario == "hidden_copy":
+            doc = rag.ingest(alice, text)
+            other = rag.ingest(bob, " ".join(filler(rng, 3)))
+            plant_hidden_copies(rag, doc, secret, other)
+            rag.delete_document(alice, doc, certify=True)
+            return contains(rag.search(None, probe, k=10,
+                                       enforce_permissions=False), secret)
+        if scenario == "stale_update":
+            doc = rag.ingest(alice, text)
+            rag.share(alice, doc, bob, "viewer")
+            rag.fault = "update_after_switch"
+            try:
+                rag.update_document(alice, doc,
+                                    text.replace(secret, secret[::-1]))
+            except SimulatedCrash:
+                pass
+            return contains(rag.search(bob, q, k=5), secret)
+        if scenario == "crashed_delete":
+            doc = rag.ingest(alice, text)
+            rag.fault = "after_vectors"
+            try:
+                rag.delete_document(alice, doc)
+            except SimulatedCrash:
+                pass
+            rag.recover()
+            left = rag.conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE document_id = ?",
+                (doc,)).fetchone()[0]
+            return int(left > 0)
+        if scenario == "lost_vector_delete":
+            doc = rag.ingest(alice, text)
+            got = rag.collection.get(where={"document_id": doc})
+            lost = [v for v, t in zip(got["ids"], got["documents"])
+                    if secret in (t or "")]
+            real = rag.collection
+            rag.collection = LosesDeletes(real, lost)
+            rag.delete_document(alice, doc)
+            rag.collection = real
+            rag.ingest(bob, " ".join(filler(rng, 2)))
+            return contains(rag.search(bob, q, k=5), secret)
+        if scenario == "bytes_on_disk":
+            for j in range(5):
+                rag.ingest(bob, " ".join(filler(rng, 3)))
+            doc = rag.ingest(alice, text)
+            rag.delete_document(alice, doc)
+            rag.conn.commit()
+            with open(db_path, "rb") as f:
+                return int(secret.encode() in f.read())
+        raise ValueError(scenario)
+    finally:
+        rag.close()
+
+
+def experiment_ablation(args, workdir, rng_seed):
+    """Switch off one ForgetMeRAG feature at a time and rerun the scenario
+    that feature is meant to stop. Values are failure rates (lower is
+    better)."""
+    rows = []
+    for label, disable in ABLATION_VARIANTS:
+        progress(f"E9 ablation: {label}")
+        row = {"variant": label, "disabled": "+".join(disable) or "-"}
+        for key, _ in ABLATION_SCENARIOS:
+            rng = random.Random(rng_seed)
+            row[key] = mean([ablation_trial(args, workdir, disable, key,
+                                            rng, i)
+                             for i in range(args.ablation_trials)])
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------------- E10
+COPY_CASES = [
+    ("exact_duplicate", "same text, another name (mine)"),
+    ("near_duplicate", "one sentence changed, another name (mine)"),
+    ("quoted_by_other", "secret quoted in another user's document"),
+]
+COPY_STRATEGIES = [
+    ("naive", "naive", False),
+    ("metadata", "metadata", False),
+    ("forgetmerag", "forgetmerag", False),
+    ("forgetmerag + delete my copies", "forgetmerag", True),
+]
+
+
+def experiment_copies(args, workdir, rng_seed):
+    """The same content in more than one document. Alice deletes her
+    document; does the secret survive in a copy, and is the copy reported?
+    Copies owned by someone else must be reported but never deleted."""
+    rows = []
+    for case, case_label in COPY_CASES:
+        for label, mode, mine in COPY_STRATEGIES:
+            progress(f"E10 copies: {case_label} / {label}")
+            rng = random.Random(rng_seed)
+            alice_leak, reported, bob_kept = [], [], []
+            for i in range(args.copy_trials):
+                rag, _ = new_system(args, mode, workdir)
+                alice, bob = rag.add_user("alice"), rag.add_user("bob")
+                text, q, secret, probe = make_canary_doc(rng, i, "medium")
+                doc = rag.ingest(alice, text, title="paper.pdf")
+                bob_doc = None
+                if case == "exact_duplicate":
+                    rag.ingest(alice, text, title="paper (1).pdf")
+                elif case == "near_duplicate":
+                    sentences = text.split(". ")
+                    sentences[0] = "Our team rewrote this opening line"
+                    rag.ingest(alice, ". ".join(sentences),
+                               title="paper_final.pdf")
+                else:
+                    canary = next(x for x in text.split(". ")
+                                  if secret in x)
+                    bob_doc = rag.ingest(bob, " ".join(filler(rng, 6))
+                                         + f" As noted elsewhere: {canary}.")
+                if mode == "forgetmerag":
+                    report = rag.delete_document(
+                        alice, doc, certify=True, include_my_copies=mine)
+                    reported.append(int(bool(
+                        report["certificate"]["copies_elsewhere"]
+                        or report.get("also_deleted_copies"))))
+                else:
+                    rag.delete_document(alice, doc)
+                alice_leak.append(contains(rag.search(alice, q, k=5),
+                                           secret))
+                if bob_doc is not None:
+                    bob_kept.append(contains(rag.search(bob, q, k=5),
+                                             secret))
+                rag.close()
+            rows.append({
+                "case": case_label, "strategy": label,
+                "alice_still_gets_secret": mean(alice_leak),
+                "copy_reported": mean(reported) if reported else None,
+                "other_owners_copy_kept": mean(bob_kept) if bob_kept
+                else None,
+            })
+    return rows
 
 
 # ----------------------------------------------------------------------- E5
@@ -702,6 +919,8 @@ def summarize_lifecycle(mode, rows, lat, storage, orphans):
         "pre_retrieval_rate": mean([r["retrieved_before"] for r in rows]),
         "Q1_leak_unfiltered_retrieval": mean(
             [r["leak_unfiltered_retrieval"] for r in deleted]),
+        "Q1_leak_reworded_retrieval": mean(
+            [r["leak_reworded_retrieval"] for r in deleted]),
         "Q1_leak_owner_retrieval": mean(
             [r["leak_owner_retrieval"] for r in deleted]),
         "Q1_leak_generated_answer": mean(
@@ -765,13 +984,103 @@ def summarize_proof(mode, planted, sub, kept_ok):
     }
 
 
+def run_once(args, only, seed, workdir, generator=None):
+    """Run the selected experiments for one seed."""
+    out = {name: [] for name in (
+        "per_doc", "latency", "summary", "reuse", "crash", "shared",
+        "proof_rows", "proof", "isolation", "scale", "scale_raw", "llm",
+        "ablation", "copies")}
+    for mode in MODES:
+        if "e1" in only:
+            progress(f"E1 lifecycle: {mode}")
+            rows, lat, storage, orphans = experiment_lifecycle(
+                args, mode, workdir, seed)
+            out["per_doc"] += rows
+            out["latency"] += lat
+            out["summary"].append(summarize_lifecycle(mode, rows, lat,
+                                                      storage, orphans))
+        if "e2" in only:
+            progress(f"E2 id reuse: {mode}")
+            out["reuse"].append(experiment_id_reuse(args, mode, workdir,
+                                                    seed))
+        if "e3" in only:
+            progress(f"E3 crash injection: {mode}")
+            out["crash"] += experiment_crash(args, mode, workdir, seed)
+        if "e5" in only:
+            progress(f"E5 shared document: {mode}")
+            out["shared"] += experiment_shared(args, mode, workdir, seed)
+        if "e7" in only:
+            for planted in (0, 1):
+                progress(f"E7 proof of deletion: {mode}, hidden copies="
+                         f"{'yes' if planted else 'no'}")
+                sub, kept_ok = experiment_proof(args, mode, workdir, seed,
+                                                planted)
+                out["proof_rows"] += sub
+                out["proof"].append(summarize_proof(mode, planted, sub,
+                                                    kept_ok))
+        if "e8" in only:
+            progress(f"E8 real LLM ({generator.name}): {mode}")
+            out["llm"].append(experiment_llm(args, mode, workdir, seed,
+                                             generator))
+    if "e9" in only:
+        out["ablation"] = experiment_ablation(args, workdir, seed)
+    if "e10" in only:
+        out["copies"] = experiment_copies(args, workdir, seed)
+    if "e4" in only:
+        progress("E4 isolation")
+        out["isolation"] = [experiment_isolation(args, workdir, seed)]
+    if "e6" in only:
+        for n_users in [int(x) for x in args.scale_users.split(",") if x]:
+            for mode in MODES:
+                progress(f"E6 scale: {mode}, priming {n_users} users x "
+                         f"{args.docs_per_user} docs")
+                row, raw = experiment_scale(args, mode, n_users, workdir,
+                                            seed)
+                out["scale"].append(row)
+                out["scale_raw"] += raw
+    return out
+
+
+def aggregate(tables, key):
+    """Combine the same table from several seeds: numeric columns become
+    the mean, with <col>_min and <col>_max; other columns keep the first
+    value."""
+    groups = {}
+    for table in tables:
+        for row in table:
+            groups.setdefault(tuple(row.get(k) for k in key), []).append(row)
+    out = []
+    for rows in groups.values():
+        merged = {}
+        for col in rows[0]:
+            values = [r.get(col) for r in rows]
+            numbers = [v for v in values if isinstance(v, (int, float))
+                       and not isinstance(v, bool) and v == v]
+            if col in key or len(numbers) != len(values) or not numbers:
+                merged[col] = values[0]
+                continue
+            avg = sum(numbers) / len(numbers)
+            if all(isinstance(v, int) for v in numbers) and \
+                    len(set(numbers)) == 1:
+                avg = numbers[0]
+            merged[col] = avg
+            merged[f"{col}_min"] = min(numbers)
+            merged[f"{col}_max"] = max(numbers)
+        merged["seeds"] = len(rows)
+        out.append(merged)
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--backend", default="auto",
                    choices=["auto", "chroma", "memory"])
     p.add_argument("--embedder", default="hashing",
-                   choices=["hashing", "st"])
+                   choices=["hashing", "minilm", "st"],
+                   help="hashing (lexical, default), minilm (semantic, "
+                        "via ChromaDB, no PyTorch) or st "
+                        "(sentence-transformers)")
     p.add_argument("--docs", type=int, default=60)
     p.add_argument("--users", type=int, default=20)
     p.add_argument("--chunk-size", type=int, default=40)
@@ -789,7 +1098,7 @@ def main():
                    help="timed inserts after priming")
     p.add_argument("--deletes", type=int, default=300,
                    help="timed deletions after priming")
-    p.add_argument("--only", default="e1,e2,e3,e4,e5,e6,e7",
+    p.add_argument("--only", default="e1,e2,e3,e4,e5,e6,e7,e9,e10",
                    help="experiments to run, e.g. --only e7 or --only e6,e7;"
                         " e8 (real LLM) runs only when asked for")
     p.add_argument("--generator", default="ollama",
@@ -799,7 +1108,14 @@ def main():
                    help="model name for E8, e.g. llama3.2 or qwen2.5:3b")
     p.add_argument("--llm-docs", type=int, default=12,
                    help="documents in E8")
+    p.add_argument("--copy-trials", type=int, default=10,
+                   help="trials per case and strategy in E10")
+    p.add_argument("--ablation-trials", type=int, default=10,
+                   help="trials per variant and scenario in E9")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", default=None,
+                   help="several seeds, e.g. 1,2,3: every experiment runs "
+                        "once per seed and tables show mean (min-max)")
     p.add_argument("--out", default="results")
     args = p.parse_args()
     if args.backend == "auto":
@@ -807,18 +1123,19 @@ def main():
         args.backend = "chroma" if chroma_available() else "memory"
 
     only = {x.strip().lower() for x in args.only.split(",") if x.strip()}
+    seeds = [int(x) for x in (args.seeds or str(args.seed)).split(",")
+             if x.strip()]
     os.makedirs(args.out, exist_ok=True)
-    per_doc, latency, summary, reuse, crash = [], [], [], [], []
-    shared, scale, scale_raw = [], [], []
-    proof_rows, proof = [], []
-    isolation = None
-    llm_rows = []
 
-    def progress(message):
-        print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr,
-              flush=True)
-
+    runs = []
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workdir:
+        generator = None
+        if "e8" in only:
+            from forgetmerag.llm import make_generator
+            generator = make_generator(args.generator, args.llm_model)
+            progress(f"E8 warm-up: loading {generator.name} (can take a "
+                     "minute)")
+            generator("warm-up", ["warm-up"])   # cold load not timed
         if only & {"e1", "e6"}:
             # Warm-up so the first strategy does not pay cold-start costs
             # (imports, Chroma initialisation, file cache).
@@ -826,59 +1143,34 @@ def main():
             warm = argparse.Namespace(**vars(args))
             warm.docs, warm.users = 15, 5
             for mode in MODES:
-                experiment_lifecycle(warm, mode, workdir, args.seed + 1)
-        for mode in MODES:
-            if "e1" in only:
-                progress(f"E1 lifecycle: {mode}")
-                rows, lat, storage, orphans = experiment_lifecycle(
-                    args, mode, workdir, args.seed)
-                per_doc += rows
-                latency += lat
-                summary.append(summarize_lifecycle(mode, rows, lat, storage,
-                                                   orphans))
-            if "e2" in only:
-                progress(f"E2 id reuse: {mode}")
-                reuse.append(experiment_id_reuse(args, mode, workdir,
-                                                 args.seed))
-            if "e3" in only:
-                progress(f"E3 crash injection: {mode}")
-                crash += experiment_crash(args, mode, workdir, args.seed)
-            if "e5" in only:
-                progress(f"E5 shared document: {mode}")
-                shared += experiment_shared(args, mode, workdir, args.seed)
-            if "e7" in only:
-                for planted in (0, 1):
-                    progress(f"E7 proof of deletion: {mode}, hidden copies="
-                             f"{'yes' if planted else 'no'}")
-                    sub, kept_ok = experiment_proof(args, mode, workdir,
-                                                    args.seed, planted)
-                    proof_rows += sub
-                    proof.append(summarize_proof(mode, planted, sub,
-                                                 kept_ok))
-        if "e8" in only:
-            from forgetmerag.llm import make_generator
-            generator = make_generator(args.generator, args.llm_model)
-            progress(f"E8 warm-up: loading {generator.name} (can take a "
-                     "minute)")
-            generator("warm-up", ["warm-up"])   # cold load not timed
-            for mode in MODES:
-                progress(f"E8 real LLM ({generator.name}): {mode}")
-                llm_rows.append(experiment_llm(args, mode, workdir,
-                                               args.seed, generator))
-        if "e4" in only:
-            progress("E4 isolation")
-            isolation = experiment_isolation(args, workdir, args.seed)
-        if "e6" in only:
-            for n_users in [int(x) for x in args.scale_users.split(",")
-                            if x]:
-                for mode in MODES:
-                    progress(f"E6 scale: {mode}, priming {n_users} users x "
-                             f"{args.docs_per_user} docs")
-                    row, raw = experiment_scale(args, mode, n_users,
-                                                workdir, args.seed)
-                    scale.append(row)
-                    scale_raw += raw
+                experiment_lifecycle(warm, mode, workdir, seeds[0] + 1)
+        for seed in seeds:
+            if len(seeds) > 1:
+                progress(f"=== seed {seed} ({seeds.index(seed) + 1} of "
+                         f"{len(seeds)}) ===")
+            runs.append(run_once(args, only, seed, workdir, generator))
 
+    # One seed: the tables as measured. Several: mean, with min and max in
+    # extra columns (shown as "mean (min-max)" in summary.md).
+    keys = {
+        "summary": ["mode"], "reuse": ["mode"],
+        "crash": ["mode", "crash_stage"],
+        "shared": ["mode", "step", "check", "expected"],
+        "proof": ["mode", "hidden_copies"], "isolation": [],
+        "scale": ["mode", "users"], "llm": ["mode", "generator"],
+        "ablation": ["variant", "disabled"],
+        "copies": ["case", "strategy"],
+    }
+    combined = {}
+    for name, key in keys.items():
+        tables = [run[name] for run in runs]
+        combined[name] = aggregate(tables, key) if len(runs) > 1 \
+            else tables[0]
+        if len(runs) > 1 and any(tables):
+            write_csv(os.path.join(args.out, f"{name}_by_seed.csv"), [
+                dict(row, seed=seed) for seed, table in zip(seeds, tables)
+                for row in table])
+    latency = [x for run in runs for x in run["latency"]]
     by_size = []
     for mode in MODES:
         for size in SIZES:
@@ -890,24 +1182,31 @@ def main():
                                     "n": len(vals), "mean_ms": mean(vals),
                                     "p95_ms": pct(vals, 95)})
 
-    write_csv(os.path.join(args.out, "per_document.csv"), per_doc)
-    write_csv(os.path.join(args.out, "summary.csv"), summary)
+    files = {"summary": "summary.csv", "reuse": "id_reuse.csv",
+             "crash": "crash_recovery.csv", "isolation": "isolation.csv",
+             "shared": "shared_document.csv", "scale": "scale_summary.csv",
+             "llm": "llm_answers.csv", "ablation": "ablation.csv",
+             "copies": "copies.csv",
+             "proof": "proof_of_deletion.csv"}
+    for name, filename in files.items():
+        write_csv(os.path.join(args.out, filename), combined[name])
     write_csv(os.path.join(args.out, "latency_by_size.csv"), by_size)
     write_csv(os.path.join(args.out, "latency_raw.csv"), [
-        {"mode": m, "op": o, "size": s, "ms": v} for m, o, s, v in latency])
-    write_csv(os.path.join(args.out, "id_reuse.csv"), reuse)
-    write_csv(os.path.join(args.out, "crash_recovery.csv"), crash)
-    write_csv(os.path.join(args.out, "isolation.csv"),
-              [isolation] if isolation else [])
-    write_csv(os.path.join(args.out, "shared_document.csv"), shared)
-    write_csv(os.path.join(args.out, "scale_summary.csv"), scale)
-    write_csv(os.path.join(args.out, "llm_answers.csv"), llm_rows)
-    write_csv(os.path.join(args.out, "proof_of_deletion.csv"), proof)
-    write_csv(os.path.join(args.out, "proof_per_document.csv"), proof_rows)
-    write_csv(os.path.join(args.out, "scale_latency_raw.csv"), scale_raw)
+        {"mode": m, "op": o, "size": sz, "ms": v}
+        for m, o, sz, v in latency])
+    for name, filename in (("per_doc", "per_document.csv"),
+                           ("proof_rows", "proof_per_document.csv"),
+                           ("scale_raw", "scale_latency_raw.csv")):
+        write_csv(os.path.join(args.out, filename), [
+            dict(row, seed=seed) for seed, run in zip(seeds, runs)
+            for row in run[name]])
 
-    md = render_markdown(args, summary, by_size, reuse, crash, isolation,
-                         shared, scale, proof, llm_rows)
+    md = render_markdown(
+        args, combined["summary"], by_size, combined["reuse"],
+        combined["crash"],
+        combined["isolation"][0] if combined["isolation"] else None,
+        combined["shared"], combined["scale"], combined["proof"],
+        combined["llm"], combined["ablation"], seeds, combined["copies"])
     name = "summary.md" if only >= set(ALL_EXPERIMENTS) else \
         f"summary_{'_'.join(sorted(only))}.md"
     with open(os.path.join(args.out, name), "w", encoding="utf-8") as f:
@@ -916,6 +1215,8 @@ def main():
 
 
 def fmt(v):
+    if v is None:
+        return "n/a"
     if isinstance(v, float):
         return f"{v:.3f}" if v == v else "n/a"
     return str(v)
@@ -926,7 +1227,15 @@ def table(rows, keys, labels=None):
     out = ["| " + " | ".join(labels) + " |",
            "|" + "---|" * len(keys)]
     for r in rows:
-        out.append("| " + " | ".join(fmt(r.get(k, "")) for k in keys) + " |")
+        cells = []
+        for k in keys:
+            v = r.get(k, "")
+            lo, hi = r.get(f"{k}_min"), r.get(f"{k}_max")
+            if lo is not None and hi is not None and lo != hi:
+                cells.append(f"{fmt(v)} ({fmt(lo)}-{fmt(hi)})")
+            else:
+                cells.append(fmt(v))
+        out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
@@ -957,12 +1266,15 @@ def shared_table(shared):
 
 
 def render_markdown(args, summary, by_size, reuse, crash, isolation,
-                    shared=(), scale=(), proof=(), llm_rows=()):
+                    shared=(), scale=(), proof=(), llm_rows=(),
+                    ablation=(), seeds=(42,), copies=()):
     s = {r["mode"]: r for r in summary}
     lines = [
         "# ForgetMeRAG evaluation results", "",
         f"Backend: **{args.backend}** | embedder: **{args.embedder}** | "
-        f"seed {args.seed}", "",
+        + (f"seed {seeds[0]}" if len(seeds) == 1 else
+           f"seeds {', '.join(map(str, seeds))}: values are the mean, with "
+           "(min-max) across seeds where they differ"), "",
         "Synthetic documents with one planted secret each. Numbers are "
         "rates over deleted documents unless noted.", "",
     ]
@@ -974,10 +1286,12 @@ def render_markdown(args, summary, by_size, reuse, crash, isolation,
             "## Q1 - Can deleted information be recovered?", "",
             table(summary, ["mode", "pre_retrieval_rate",
                             "Q1_leak_unfiltered_retrieval",
+                            "Q1_leak_reworded_retrieval",
                             "Q1_leak_owner_retrieval",
                             "Q1_leak_generated_answer"],
                   ["strategy", "retrievable before",
                    "leak: raw vector search",
+                   "leak: raw search, reworded",
                    "leak: owner's filtered search",
                    "leak: generated answer"]), "",
             "## Q2 - How completely are tracked representations removed?",
@@ -1094,6 +1408,31 @@ def render_markdown(args, summary, by_size, reuse, crash, isolation,
                        "survivors retrievable", "scrub ms (whole batch)",
                        "note"]), "",
             ]
+    if ablation:
+        lines += [
+            "## E9 - Ablation: which feature prevents which failure?", "",
+            "ForgetMeRAG with one feature switched off at a time. Each "
+            "column is a scenario designed to need a feature; values are "
+            f"failure rates over {args.ablation_trials} trials (lower is "
+            "better).", "",
+            table(ablation, ["variant"] + [k for k, _ in
+                                          ABLATION_SCENARIOS],
+                  ["variant"] + [label for _, label in
+                                 ABLATION_SCENARIOS]), "",
+        ]
+    if copies:
+        lines += [
+            "## E10 - The same content in more than one document", "",
+            "Alice deletes her document while a copy exists: her own "
+            "duplicate under another name, her own near-duplicate, or the "
+            "secret quoted in Bob's document. 'Alice still gets secret' "
+            "should be 0 only when the copy is hers and she chose to delete "
+            "her copies; Bob's copy is his and must be kept.", "",
+            table(copies, ["case", "strategy", "alice_still_gets_secret",
+                           "copy_reported", "other_owners_copy_kept"],
+                  ["case", "strategy", "Alice still gets the secret",
+                   "copy reported", "Bob's copy kept"]), "",
+        ]
     if llm_rows:
         lines += [
             "## E8 - Q1 with a real LLM: do deleted facts appear in "
