@@ -1,7 +1,7 @@
 mode,deleted_docs,hidden_copies,metadata_says_deleted,content_certified_deleted,physically_clean_on_disk,secret_retrievable,residue_sql_rows,residue_vectors_text,residue_vectors_embedding,residue_retrieval_hits,residue_disk_tokens,residue_disk_files,found_and_repaired,physically_clean_after_scrub,scrub_ms,scrub_note,chroma_healthy_after_scrub,survivors_still_retrievable,certify_ms_p50
-naive,20,no,0,0,0,0.9,40,218,120,554,40,"chroma.sqlite3, proof_naive_1.db",0,,,,,1,
-naive,20,yes,0,0,0,0.8,76,254,160,604,40,"chroma.sqlite3, proof_naive_2.db",0,,,,,1,
-metadata,20,no,1,0,0,0,40,0,0,0,40,"chroma.sqlite3, proof_metadata_3.db",0,,,,,1,
-metadata,20,yes,1,0,0,0.9,76,36,40,94,60,"chroma.sqlite3, data_level0.bin, proof_metadata_4.db",0,,,,,1,
-forgetmerag,20,no,1,1,0,0,0,0,0,0,21,"chroma.sqlite3, data_level0.bin",0,0.95,29.37489999749232,,1,1,85.55089999572374
-forgetmerag,20,yes,1,1,0,0,0,0,0,0,21,"chroma.sqlite3, data_level0.bin",20,0.95,28.197899999213405,,1,1,182.20679999649292
+naive,20,no,0,0,0,0.9,40,218,120,554,912,"chroma.sqlite3, proof_naive_26.db",0,,,,,1,
+naive,20,yes,0,0,0,0.8,76,254,160,604,918,"chroma.sqlite3, data_level0.bin, proof_naive_27.db",0,,,,,1,
+metadata,20,no,1,0,0,0,40,0,0,0,912,"chroma.sqlite3, proof_metadata_70.db",0,,,,,1,
+metadata,20,yes,1,0,0,0.9,76,36,40,94,918,"chroma.sqlite3, data_level0.bin, proof_metadata_71.db",0,,,,,1,
+forgetmerag,20,no,1,1,0,0,0,0,0,0,456,chroma.sqlite3,0,1,9.176042003673501,,1,1,30.826979003904853
+forgetmerag,20,yes,1,1,0,0,0,0,0,0,456,chroma.sqlite3,20,1,9.416916989721358,,1,1,67.42410398874199

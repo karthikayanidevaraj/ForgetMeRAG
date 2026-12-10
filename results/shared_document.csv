@@ -3,13 +3,13 @@ naive,0 shared,"A, B, C can all retrieve it",1,1,20
 naive,0 shared,outsider D can retrieve it,0,0,20
 naive,1 editor B edits,old text still served (search),0,1,20
 naive,1 editor B edits,old text still served (answer),0,1,20
-naive,1 editor B edits,"new text retrievable by A, B, C",1,0.95,20
+naive,1 editor B edits,"new text retrievable by A, B, C",1,1,20
 naive,2 viewer C leaves,C can still retrieve (search),0,0,20
 naive,2 viewer C leaves,C can still retrieve (answer),0,1,20
-naive,2 viewer C leaves,A and B keep access,1,0.95,20
+naive,2 viewer C leaves,A and B keep access,1,1,20
 naive,3 owner removes B,B can still retrieve (search),0,0,20
 naive,3 owner removes B,B can still retrieve (answer),0,1,20
-naive,3 owner removes B,A keeps access,1,0.95,20
+naive,3 owner removes B,A keeps access,1,1,20
 naive,4 owner deletes globally,any collaborator retrieves (search),0,0,20
 naive,4 owner deletes globally,any collaborator retrieves (answer),0,1,20
 naive,4 owner deletes globally,secret still in raw vector store,0,1,20
