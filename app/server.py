@@ -32,7 +32,6 @@ PAPER = (
     "Results show lineage tracking adds little insertion overhead."
 )
 GROCERIES = "Dave's grocery list: apples, oat milk and coffee beans."
-SECRET_RE = re.compile(r"\b[A-Z]{3,}-\d{3,}\b")
 
 
 class Demo:
@@ -46,7 +45,9 @@ class Demo:
         self.reset("forgetmerag")
 
     # ------------------------------------------------------------- setup
-    def reset(self, mode):
+    def reset(self, mode, secret=None):
+        # A new secret replaces the old one; otherwise keep the current one.
+        self.secret = secret or getattr(self, "secret", "BLUEHERON-7731")
         if self.rag is not None:
             self.rag.close()
         self.round += 1
@@ -68,7 +69,9 @@ class Demo:
         self.log = []
         self.certificate = None
         self.users = {name: self.rag.add_user(name) for name in PEOPLE}
-        paper = self.upload("Alice", "Research paper", PAPER, quiet=True)
+        paper = self.upload("Alice", "Research paper",
+                            PAPER.replace("BLUEHERON-7731", self.secret),
+                            quiet=True)
         self.rag.share(self.users["Alice"], paper, self.users["Bob"],
                        "editor")
         self.rag.share(self.users["Alice"], paper, self.users["Carol"],
@@ -104,7 +107,8 @@ class Demo:
         return {"who": who, "question": question,
                 "answer": result["answer"], "cached": result["cached"],
                 "sources": sources,
-                "secrets": SECRET_RE.findall(result["answer"])}
+                "secrets": [self.secret] if self.secret in result["answer"]
+                else []}
 
     def share(self, actor, doc, target, role):
         self.rag.share(self.uid(actor), doc, self.uid(target), role)
@@ -124,9 +128,56 @@ class Demo:
             f" Verified: {report['verified']}." if report.get("verified")
             is not None else " (No verification in this mode.)"))
 
+    def duplicate(self, actor="Alice"):
+        """The same paper uploaded again under a slightly different name,
+        the way a browser saves a second download as "name (1)"."""
+        paper = self.paper_id()
+        if paper is None:
+            raise ValueError("The research paper is already deleted.")
+        text = self.rag.conn.execute(
+            "SELECT content FROM documents WHERE document_id = ?",
+            (paper,)).fetchone()[0]
+        if "Research paper (1)" in self.titles.values():
+            raise ValueError("Alice already uploaded “Research paper (1)”.")
+        return self.upload(actor, "Research paper (1)", text)
+
+    def copies_of(self, doc):
+        """Other live documents holding this one's content, as ForgetMeRAG
+        reports them. Regular deletion has no way to know about them."""
+        if self.mode != "forgetmerag":
+            return []
+        return [{"id": c["document_id"],
+                 "title": self.titles.get(c["document_id"],
+                                          f"#{c['document_id']}"),
+                 "owner": self.name_of(c["owner_id"]), "kind": c["kind"]}
+                for c in self.rag.find_copies(doc)]
+
+    def delete_copies(self, actor, ids):
+        """'Delete my copies too': only the actor's own duplicates."""
+        removed = []
+        for doc in ids:
+            owner = self.rag.conn.execute(
+                "SELECT owner_id FROM documents WHERE document_id = ?",
+                (doc,)).fetchone()
+            if owner and owner[0] == self.uid(actor):
+                fingerprint = audit.capture(self.rag, doc)
+                self.rag.delete_document(self.uid(actor), doc, certify=True)
+                removed.append(self.titles.get(doc, f"#{doc}"))
+                self.deleted.append((doc, removed[-1], fingerprint))
+        self.rag.conn.commit()
+        if self.certificate:
+            self.certificate["copies"] = [
+                c for c in self.certificate.get("copies", [])
+                if c["title"] not in removed]
+            self.certificate["copies_removed"] = removed
+        self.note(f"{actor} also deleted her copies: "
+                  + (", ".join(f"“{t}”" for t in removed) or "none") + ".")
+        return removed
+
     def delete(self, actor, doc):
         fingerprint = audit.capture(self.rag, doc)
         title = self.titles[doc]
+        copies = self.copies_of(doc)
         if self.mode == "forgetmerag":
             report = self.rag.delete_document(self.uid(actor), doc,
                                               certify=True)
@@ -141,6 +192,7 @@ class Demo:
             "before": public(report.get("certificate_before_repair")),
             "after": public(cert),
             "repaired": report.get("repaired"),
+            "copies": copies, "copies_removed": [],
         }
         self.note(f"{actor} deleted “{title}” for everyone.")
 
@@ -150,11 +202,13 @@ class Demo:
         row = self.rag.conn.execute(
             "SELECT content FROM chunks WHERE document_id = ? "
             "ORDER BY length(content) DESC", (doc,)).fetchall()
-        secret_rows = [r[0] for r in row if SECRET_RE.search(r[0])] or \
+        secret_rows = [r[0] for r in row if self.secret in r[0]] or \
             [r[0] for r in row]
         if not secret_rows:
             raise ValueError("That document has no chunks to copy")
-        other = next(d for d in self.live_docs() if d != doc)
+        others = [d for d in self.live_docs() if d != doc]
+        other = next((d for d in others
+                      if self.titles.get(d) == "Grocery list"), others[0])
         self.rag.collection.upsert(
             ids=[f"bug_copy_{doc}_{len(self.log)}"],
             embeddings=self.rag.embedder([secret_rows[0]]),
@@ -185,10 +239,17 @@ class Demo:
         return [{"document": self.titles.get(h["document_id"],
                                              f"id {h['document_id']}"),
                  "text": h["text"] or "(embedding stored without text)",
-                 "secrets": SECRET_RE.findall(h["text"] or "")}
+                 "secrets": [self.secret] if self.secret in (h["text"] or "")
+                 else []}
                 for h in hits]
 
     # ------------------------------------------------------------- state
+    def paper_id(self):
+        row = self.rag.conn.execute(
+            "SELECT document_id FROM documents WHERE title = ? "
+            "AND status = 'active'", ("Research paper",)).fetchone()
+        return row[0] if row else None
+
     def live_docs(self):
         return [r[0] for r in self.rag.conn.execute(
             "SELECT document_id FROM documents ORDER BY document_id")]
@@ -202,15 +263,16 @@ class Demo:
     def state(self):
         rag = self.rag
         docs = []
-        for doc, owner, status, version in rag.conn.execute(
-                "SELECT document_id, owner_id, status, current_version "
-                "FROM documents ORDER BY document_id").fetchall():
+        for doc, owner, status, version, content in rag.conn.execute(
+                "SELECT document_id, owner_id, status, current_version, "
+                "content FROM documents ORDER BY document_id").fetchall():
             roles = dict(rag.conn.execute(
                 "SELECT user_id, role FROM permissions WHERE "
                 "document_id = ?", (doc,)).fetchall())
             docs.append({
                 "id": doc, "title": self.titles.get(doc, f"#{doc}"),
                 "owner": self.name_of(owner), "status": status,
+                "content": content,
                 "version": version,
                 "roles": {self.name_of(u): r for u, r in roles.items()},
                 "chunks": count(rag, "SELECT COUNT(*) FROM chunks WHERE "
@@ -239,6 +301,7 @@ class Demo:
             })
         return {
             "mode": self.mode, "backend": self.backend, "llm": self.llm_name,
+            "secret": self.secret,
             "people": PEOPLE, "docs": docs, "deleted": deleted,
             "totals": {
                 "chunks": count(rag, "SELECT COUNT(*) FROM chunks"),
@@ -275,22 +338,44 @@ def public(cert):
 DEMO = None
 
 
-def friendly(message):
+def friendly(message, demo=None):
     """'User 2 has role 'editor' on document 1; needs one of ('owner',)'
     -> 'Bob is an editor of “Research paper”; only the owner can do that.'"""
     m = re.match(r"User (\d+) has role '?(\w+)'? on document (\d+); "
                  r"needs one of \((.*)\)", message)
     if not m:
         return message
-    who = DEMO.name_of(int(m.group(1)))
+    demo = demo or DEMO
+    who = demo.name_of(int(m.group(1)))
     role = m.group(2)
-    title = DEMO.titles.get(int(m.group(3)), "this document")
+    title = demo.titles.get(int(m.group(3)), "this document")
     allowed = [r.strip(" '") for r in m.group(4).split(",") if r.strip(" '")]
     has = "has no access to" if role == "None" else (
         f"is {'an' if role[0] in 'aeiou' else 'a'} {role} of")
     need = " or ".join(f"the {r}" if r == "owner" else f"an {r}"
                        if r[0] in "aeiou" else f"a {r}" for r in allowed)
     return f"{who} {has} “{title}”. Only {need} can do that."
+
+
+QUESTION = "What is the experiment codename?"
+
+
+def check_secret(text):
+    """A secret typed in the demo, e.g. one the professor makes up. It must
+    be distinctive, or the trackers would find it in unrelated text."""
+    secret = " ".join(str(text).split())
+    if not 6 <= len(secret) <= 40:
+        raise ValueError("Use a secret of 6 to 40 characters, like "
+                         "PURPLE-OTTER-42.")
+    if '"' in secret or "%" in secret or "_" in secret:
+        raise ValueError("Please leave out quotes, % and _.")
+    base = (PAPER + " " + GROCERIES + " " + QUESTION).lower()
+    if secret.lower() in base:
+        raise ValueError("That text already appears in the demo documents. "
+                         "Try something more unusual, like PURPLE-OTTER-42.")
+    return secret
+
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -306,7 +391,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def route(self):
+        # Ignore ?query and a trailing slash.
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        return path.rstrip("/") or "/"
+
     def do_GET(self):
+        self.path = self.route()
         if self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "index.html"), "rb") as f:
                 self.send(200, f.read(), "text/html; charset=utf-8")
@@ -316,13 +407,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send(404, {"error": "Not found"})
 
     def do_POST(self):
+        self.path = self.route()
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         action = self.path.rsplit("/", 1)[-1]
         try:
             result = None
             if action == "reset":
-                DEMO.reset(body.get("mode", "forgetmerag"))
+                secret = body.get("secret")
+                DEMO.reset(body.get("mode", "forgetmerag"),
+                           check_secret(secret) if secret else None)
             elif action == "ask":
                 result = DEMO.ask(body["who"], body["question"])
             elif action == "upload":
@@ -338,6 +432,12 @@ class Handler(BaseHTTPRequestHandler):
                 DEMO.delete(body["actor"], int(body["doc"]))
             elif action == "plant":
                 DEMO.plant(int(body["doc"]))
+            elif action == "duplicate":
+                DEMO.duplicate(body.get("actor", "Alice"))
+            elif action == "delete_copies":
+                result = DEMO.delete_copies(
+                    body.get("actor", "Alice"),
+                    [int(i) for i in body.get("ids", [])])
             elif action == "scrub":
                 result = DEMO.scrub()
             elif action == "attack":
@@ -358,20 +458,102 @@ class Handler(BaseHTTPRequestHandler):
                             "state": DEMO.state()})
 
 
+def rehearse(llm=None):
+    """Play the demo once in each mode and report what the audience will
+    see. Returns 0 if everything behaves as in the presentation."""
+    try:
+        sys.stdout.reconfigure(errors="replace")   # Windows consoles
+    except (AttributeError, ValueError):
+        pass
+    demo = Demo(llm)
+    problems = []
+    try:
+        print(f"Vector store: {demo.backend}")
+        for mode, label in (("naive", "Regular deletion"),
+                            ("forgetmerag", "ForgetMeRAG")):
+            demo.reset(mode)
+            paper = demo.paper_id()
+            demo.ask("Alice", QUESTION)
+            demo.revoke("Carol", paper, "Carol")
+            try:
+                demo.delete("Bob", paper)
+                problems.append(f"{label}: Bob (editor) could delete")
+            except AccessDenied:
+                pass
+            demo.duplicate("Alice")
+            demo.delete("Alice", paper)
+            copies = demo.certificate.get("copies", [])
+            if copies:
+                demo.delete_copies("Alice", [c["id"] for c in copies])
+            if demo.backend == "chroma" and mode == "forgetmerag":
+                demo.scrub()
+            sees = [p for p in PEOPLE
+                    if demo.secret in demo.ask(p, QUESTION)["answer"]]
+            found = any(h["secrets"] for h in
+                        demo.attack("experiment codename"))
+            st = demo.state()
+            gone = next(d for d in st["deleted"]
+                        if d["title"] == "Research paper")
+            print(f"\n{label}:")
+            print(f"  Copy found by content: "
+                  f"{', '.join(c['title'] for c in copies) or 'none'}")
+            print(f"  Still sees the codename: {', '.join(sees) or 'nobody'}")
+            print(f"  Attacker finds it: {'yes' if found else 'no'}")
+            kept = "Research paper (1)" in [d["title"] for d in st["docs"]]
+            if kept:
+                print("  Copy \"Research paper (1)\" kept, and nobody "
+                      "was told")
+            clean = gone["application_clean"] and not kept
+            print(f"  Content check: {'clean' if clean else 'NOT clean'}, "
+                  f"files on disk: "
+                  f"{'clean' if gone['disk_clean'] else 'NOT clean'}")
+            if mode == "naive" and not sees:
+                problems.append("Regular deletion shows no leak")
+            if mode == "forgetmerag":
+                if sees or found or not gone["application_clean"]:
+                    problems.append("ForgetMeRAG still leaks the codename")
+                if not copies:
+                    problems.append("ForgetMeRAG did not report the copy")
+                if demo.backend == "chroma" and not gone["disk_clean"]:
+                    problems.append("Chroma's files still hold the codename "
+                                    "after the scrub")
+    finally:
+        demo.rag.close()
+        shutil.rmtree(demo.workdir, ignore_errors=True)
+    print("\nReady for the live demo." if not problems else
+          "\nCHECK THESE BEFORE PRESENTING:\n  " + "\n  ".join(problems))
+    return 0 if not problems else 1
+
+
 def main():
     global DEMO
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--llm", choices=["ollama", "anthropic", "openai"])
+    parser.add_argument("--check", action="store_true",
+                        help="play the demo once in each mode, print what "
+                             "the audience will see and exit (run before "
+                             "presenting)")
     args = parser.parse_args()
+    if args.check:
+        sys.exit(rehearse(args.llm))
     DEMO = Demo(args.llm)
     if args.llm == "ollama":
         print("Loading the LLM (the first request can take a minute) ...")
         DEMO.generator("warm-up", ["warm-up"])
-    server = HTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"ForgetMeRAG live demo: http://localhost:{args.port}  "
-          f"(vector store: {DEMO.backend}, answers: "
-          f"{DEMO.llm_name or 'offline extractive'})  Ctrl+C to stop.")
+    # On Windows, address reuse lets a second server share the port with an
+    # old one that is still running, and the old one keeps answering.
+    HTTPServer.allow_reuse_address = os.name != "nt"
+    try:
+        server = HTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        sys.exit(f"Port {args.port} is already in use: an older demo server "
+                 "is probably still running. Close that terminal (or press "
+                 "Ctrl+C in it), or start this one with --port 8001.")
+    print(f"ForgetMeRAG live demo (vector store: {DEMO.backend}, answers: "
+          f"{DEMO.llm_name or 'offline extractive'})\n"
+          f"  Open http://localhost:{args.port}/ in your browser\n"
+          "Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

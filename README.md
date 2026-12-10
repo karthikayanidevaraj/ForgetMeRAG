@@ -118,6 +118,22 @@ python app/server.py              # then open http://localhost:8000
 python app/server.py --llm ollama # answers from a real local LLM
 ```
 
+Before presenting, run `python app/server.py --check`. It plays the demo
+once in each mode with your real vector store, prints what the audience will
+see, and ends with "Ready for the live demo." if everything behaves.
+
+### Try your own secret
+
+```bash
+python try_my_secret.py "PURPLE-OTTER-42"
+```
+
+Puts any secret you choose into a new shared document, deletes it with both
+systems, then tries to get it back by asking, by searching the raw vector
+store, and by searching the files on disk byte by byte.
+
+### The demo page
+
 One screen, standard library only, runs entirely on this machine. Alice
 owns a research paper shared with Bob (editor) and Carol (viewer). Dave has
 no access. Everyone can ask "What is the experiment codename?".
@@ -126,11 +142,21 @@ no access. Everyone can ask "What is the experiment codename?".
   story over.
 - **Research paper:** its chunks, vectors and cached answers as tiles, with
   four buttons in story order: *1. Carol leaves*, *2. Bob (editor) tries
-  to delete it* (refused: only the owner can), *3. Hide a copy (bug)*,
-  *4. Alice deletes it*. After deletion the tiles show what is still in the
+  to delete it* (refused: only the owner can), *3. Alice uploads it again
+  as "Research paper (1)"*, *4. Alice deletes it*. After deletion the tiles show what is still in the
   system.
+- **The documents:** each document's actual text, owner and who can see
+  it. Deleted files turn into grey "Deleted" pages.
+- **Codename box:** type any made-up codename (for example one your
+  professor suggests) and the story runs with it instead of BLUEHERON-7731.
 - **Is it really gone?** shows the label check next to the content check,
   and an attacker who searches the raw vector store.
+
+Step *3. Alice uploads it again as "Research paper (1)"* adds the same paper
+under a different file name, the way a browser saves a second download.
+After *4. Alice deletes it*, regular deletion stays silent and the copy still
+answers with the codename. ForgetMeRAG compares the content, reports the copy
+and offers *Delete my copies too*. It never deletes another person's copy.
 
 Suggested script (about 3 minutes):
 1. *Regular deletion.* Alice, Carol and Dave ask. Dave gets nothing.
@@ -141,9 +167,9 @@ Suggested script (about 3 minutes):
    nothing, Bob still does. Click *2. Bob (editor) tries to delete it*: it is
    refused, because only the owner can delete a shared document for
    everyone.
-4. *3. Hide a copy (bug)*, then *4. Alice deletes it*. The labels say
-   deleted, and the content check found the hidden copy, removed it, and
-   shows "Nothing left". Everyone asks again: nothing. The attacker finds
+4. *3. Alice uploads it again as "Research paper (1)"*, then *4. Alice
+   deletes it*. ForgetMeRAG reports the copy it found by content; click
+   *Delete my copies too*. Everyone asks again: nothing. The attacker finds
    nothing.
 
 ## Design
