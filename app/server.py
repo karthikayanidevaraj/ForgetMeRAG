@@ -16,6 +16,8 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
+import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -525,6 +527,18 @@ def rehearse(llm=None):
     return 0 if not problems else 1
 
 
+def open_browser(url):
+    """Open the demo in your normal browser (Chrome, Edge...). VS Code's
+    terminal sets BROWSER to its own helper, so on Windows ask Windows."""
+    try:
+        if os.name == "nt":
+            os.startfile(url)
+        else:
+            webbrowser.open(url)
+    except Exception:
+        print(f"Could not open a browser. Go to {url} yourself.")
+
+
 def main():
     global DEMO
     parser = argparse.ArgumentParser(description=__doc__)
@@ -534,6 +548,8 @@ def main():
                         help="play the demo once in each mode, print what "
                              "the audience will see and exit (run before "
                              "presenting)")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="don't open the demo in your browser")
     args = parser.parse_args()
     if args.check:
         sys.exit(rehearse(args.llm))
@@ -554,6 +570,9 @@ def main():
           f"{DEMO.llm_name or 'offline extractive'})\n"
           f"  Open http://localhost:{args.port}/ in your browser\n"
           "Ctrl+C to stop.")
+    if not args.no_browser:
+        threading.Timer(1.0, open_browser,
+                        [f"http://localhost:{args.port}/"]).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
