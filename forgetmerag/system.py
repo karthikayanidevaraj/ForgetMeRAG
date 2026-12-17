@@ -47,6 +47,15 @@ FEATURES = ("cache_invalidation", "content_certificate", "write_ahead_log",
 ROLES = ("owner", "editor", "viewer")
 
 CAN_EDIT = ("owner", "editor")
+# What happens when a document has several owners and one of them asks to
+# delete it (see delete_document):
+#   last_owner_out: that owner's claim (access + cached answers) is erased
+#                   at once; the document is deleted for everyone only when
+#                   the last owner asks. Default.
+#   unanimous:      the request is recorded and nothing changes until every
+#                   owner has asked; then the document is deleted.
+#   any_owner:      one owner's request deletes it for everyone.
+CO_OWNER_POLICIES = ("last_owner_out", "unanimous", "any_owner")
 
 
 class AccessDenied(Exception):
@@ -106,13 +115,20 @@ def extractive_generator(question, contexts, max_sentences=2):
 class ForgetMeRAG:
     def __init__(self, db_path=":memory:", collection=None, embedder=None,
                  mode="forgetmerag", chunk_size=40, generator=None,
-                 disable=()):
+                 disable=(), co_owner_policy="last_owner_out"):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
+        if co_owner_policy not in CO_OWNER_POLICIES:
+            raise ValueError(
+                f"co_owner_policy must be one of {CO_OWNER_POLICIES}")
         unknown = set(disable) - set(FEATURES)
         if unknown:
             raise ValueError(f"unknown features {unknown}; use {FEATURES}")
         self.mode = mode
+        # Baselines have no notion of shared ownership: any owner's delete
+        # removes the document for everyone.
+        self.co_owner_policy = (co_owner_policy if mode == "forgetmerag"
+                                else "any_owner")
         self.disabled = frozenset(disable)
         self.chunk_size = chunk_size
         self.collection = collection or InMemoryCollection()
@@ -215,6 +231,12 @@ class ForgetMeRAG:
                 ON answer_sources (cache_id);
             CREATE INDEX IF NOT EXISTS cache_user
                 ON answer_cache (user_id, question);
+            CREATE TABLE IF NOT EXISTS deletion_requests (
+                document_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                requested_at REAL NOT NULL,
+                PRIMARY KEY (document_id, user_id)
+            );
             CREATE TABLE IF NOT EXISTS deletion_log (
                 request_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL,
@@ -280,6 +302,18 @@ class ForgetMeRAG:
                 f"{document_id}; needs one of {allowed}"
             )
         return role
+
+    def owners(self, document_id):
+        """User ids holding the owner role, oldest grant first."""
+        return [r[0] for r in self.conn.execute("""
+            SELECT user_id FROM permissions
+            WHERE document_id = ? AND role = 'owner'
+            ORDER BY granted_at, user_id""", (document_id,)).fetchall()]
+
+    def deletion_requested_by(self, document_id):
+        return [r[0] for r in self.conn.execute(
+            "SELECT user_id FROM deletion_requests WHERE document_id = ? "
+            "ORDER BY requested_at, user_id", (document_id,)).fetchall()]
 
     # ------------------------------------------------------------- ingestion
     def ingest(self, owner_id, content, title=None):
@@ -454,9 +488,10 @@ class ForgetMeRAG:
 
     # --------------------------------------------------------------- sharing
     def share(self, actor_id, document_id, target_id, role):
-        if role not in ("editor", "viewer"):
-            raise ValueError("Can only share as 'editor' or 'viewer'; use "
-                             "transfer_ownership to change the owner")
+        """Grant 'viewer', 'editor' or 'owner' (a co-owner, with the same
+        rights as the original uploader). Only an owner can share."""
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {ROLES}")
         self._require_role(actor_id, document_id, ("owner",))
         self._require_user(target_id)
         if self.role(target_id, document_id) == "owner":
@@ -525,9 +560,11 @@ class ForgetMeRAG:
         if actor_id != target_id:
             self._require_role(actor_id, document_id, ("owner",))
         target_role = self._require_role(target_id, document_id, ROLES)
-        if target_role == "owner":
+        if target_role == "owner" and actor_id != target_id:
+            raise AccessDenied("An owner cannot remove another owner")
+        if target_role == "owner" and len(self.owners(document_id)) < 2:
             raise ValueError(
-                "The owner cannot just drop access: transfer ownership "
+                "The only owner cannot just drop access: transfer ownership "
                 "first, or delete the document globally")
         if self.mode != "forgetmerag":
             # Baselines: drop the permission row only. No cache purge,
@@ -543,6 +580,16 @@ class ForgetMeRAG:
         self.conn.execute(
             "DELETE FROM permissions WHERE document_id = ? AND user_id = ?",
             (document_id, target_id))
+        self.conn.execute(
+            "DELETE FROM deletion_requests WHERE document_id = ? "
+            "AND user_id = ?", (document_id, target_id))
+        if target_role == "owner":
+            # documents.owner_id names the owner of record; hand it to the
+            # longest-standing remaining owner.
+            self.conn.execute(
+                "UPDATE documents SET owner_id = ? WHERE document_id = ? "
+                "AND owner_id = ?",
+                (self.owners(document_id)[0], document_id, target_id))
         purged = self._purge_cache(document_id, user_id=target_id)
         self.conn.commit()
         leaked = sum(
@@ -552,6 +599,8 @@ class ForgetMeRAG:
         )
         report = {
             "kind": "revoke",
+            "released_ownership": target_role == "owner",
+            "remaining_owners": len(self.owners(document_id)),
             "document_id": document_id,
             "target_user_id": target_id,
             "remaining_permission": int(
@@ -610,6 +659,26 @@ class ForgetMeRAG:
         self._require_role(actor_id, document_id, ("owner",))
         if self.mode != "forgetmerag":
             return self._baseline_delete(document_id)
+        others = [o for o in self.owners(document_id) if o != actor_id]
+        if others and self.co_owner_policy == "last_owner_out":
+            # Erase this owner's claim only; the other owners keep the
+            # document. The last owner's request deletes it for everyone.
+            report = self.revoke_access(actor_id, document_id)
+            report["kind"] = "release_ownership"
+            report["deleted_for_everyone"] = False
+            return report
+        if others and self.co_owner_policy == "unanimous":
+            self.conn.execute(
+                "INSERT OR IGNORE INTO deletion_requests VALUES (?, ?, ?)",
+                (document_id, actor_id, time.time()))
+            self.conn.commit()
+            waiting = [o for o in others
+                       if o not in self.deletion_requested_by(document_id)]
+            if waiting:
+                return {"kind": "deletion_requested",
+                        "document_id": document_id,
+                        "waiting_for_owners": waiting,
+                        "deleted_for_everyone": False, "verified": None}
         if include_my_copies:
             # Duplicates and near-duplicates that the same owner uploaded
             # under other names go too. Other people's copies are reported
@@ -673,7 +742,8 @@ class ForgetMeRAG:
         try:
             cache_purged = self._purge_cache(document_id)
             for table in ("lineage", "chunks", "permissions",
-                          "document_versions", "documents"):
+                          "deletion_requests", "document_versions",
+                          "documents"):
                 self.conn.execute(
                     f"DELETE FROM {table} WHERE document_id = ?",
                     (document_id,))
@@ -697,6 +767,7 @@ class ForgetMeRAG:
                 document_id, vector_ids, probes)
         report.update({
             "kind": "global",
+            "deleted_for_everyone": True,
             "delete_ms": (deleted_at - started) * 1000,
             "verify_ms": (time.perf_counter() - deleted_at) * 1000,
             "orphan_vectors_swept": len(orphans),
@@ -911,7 +982,14 @@ class ForgetMeRAG:
         owned = [r[0] for r in self.conn.execute("""
             SELECT document_id FROM permissions
             WHERE user_id = ? AND role = 'owner'""", (user_id,)).fetchall()]
+        released = []
         for doc in owned:
+            if len(self.owners(doc)) > 1:
+                # Another owner remains: drop only this owner's claim.
+                self.revoke_access(user_id, doc)
+                released.append(doc)
+                self._complete_unanimous(doc)
+                continue
             editor = self._one("""
                 SELECT user_id FROM permissions
                 WHERE document_id = ? AND role = 'editor'
@@ -930,6 +1008,8 @@ class ForgetMeRAG:
         self._delete_cache_ids(history)
         self.conn.execute(
             "DELETE FROM permissions WHERE user_id = ?", (user_id,))
+        self.conn.execute(
+            "DELETE FROM deletion_requests WHERE user_id = ?", (user_id,))
         self.conn.execute("""UPDATE document_versions SET editor_id = NULL
                              WHERE editor_id = ?""", (user_id,))
         self.conn.execute("""UPDATE permissions SET granted_by = NULL
@@ -952,6 +1032,7 @@ class ForgetMeRAG:
                                "WHERE owner_id = ?",
         }
         report = {"kind": "user", "transferred": transferred,
+                  "released_co_owned": released,
                   "deleted_documents": deleted}
         for name, sql in checks.items():
             params = (user_id,) * sql.count("?")
@@ -967,6 +1048,18 @@ class ForgetMeRAG:
             "WHERE request_id = ?", (request_id,))
         self._log_finish(request_id, report)
         return report
+
+    def _complete_unanimous(self, document_id):
+        """Under the unanimous policy, if every remaining owner has already
+        asked for deletion (e.g. the last holdout erased their account),
+        carry it out."""
+        if self.co_owner_policy != "unanimous":
+            return None
+        owners = self.owners(document_id)
+        asked = self.deletion_requested_by(document_id)
+        if owners and all(o in asked for o in owners):
+            return self.delete_document(owners[0], document_id)
+        return None
 
     def physical_scrub(self, chroma_dir=None):
         """Batch job: remove deleted records' leftovers from ChromaDB's own

@@ -41,9 +41,9 @@ def test_permission_matrix(team):
     with pytest.raises(AccessDenied):
         rag.delete_document(c, paper)
     with pytest.raises(ValueError):
-        rag.share(a, paper, d, "owner")           # use transfer instead
+        rag.share(a, paper, d, "admin")           # unknown role
     with pytest.raises(ValueError):
-        rag.revoke_access(a, paper)               # owner cannot just leave
+        rag.revoke_access(a, paper)               # sole owner cannot leave
 
 
 def test_unknown_user_is_rejected(team):

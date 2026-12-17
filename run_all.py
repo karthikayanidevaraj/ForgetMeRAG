@@ -86,7 +86,7 @@ def main():
 
     banner(f"4. Experiments ({'full' if args.full else 'quick'}) -> "
            f"{results}/")
-    experiments = "e1,e2,e3,e4,e5,e6,e7,e9,e10" + (",e8" if llm else "")
+    experiments = "e1,e2,e3,e4,e5,e6,e7,e9,e10,e11" + (",e8" if llm else "")
     command = ["experiments/run_evaluation.py", "--only", experiments,
                "--out", results]
     if args.full:
@@ -94,7 +94,8 @@ def main():
     else:
         command += ["--scale-users", "100,1000", "--deletes", "100",
                     "--new-docs", "100", "--ablation-trials", "5",
-                    "--copy-trials", "5", "--crash-trials", "10",
+                    "--copy-trials", "5", "--coowner-trials", "10",
+                    "--crash-trials", "10",
                     "--shared-trials", "10", "--reuse-trials", "20",
                     "--llm-docs", "6"]
     outcome["experiments"] = run("experiments", command)

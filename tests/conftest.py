@@ -21,10 +21,11 @@ def backend(request):
 def make_system(backend):
     systems = []
 
-    def factory(mode="forgetmerag"):
+    def factory(mode="forgetmerag", **options):
         collection = make_collection(
             backend, name=f"test_{next(_names)}", reset=True)
-        system = ForgetMeRAG(collection=collection, mode=mode, chunk_size=20)
+        system = ForgetMeRAG(collection=collection, mode=mode, chunk_size=20,
+                             **options)
         systems.append(system)
         return system
 

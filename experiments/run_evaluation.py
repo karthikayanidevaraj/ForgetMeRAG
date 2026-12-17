@@ -64,7 +64,8 @@ def progress(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr,
           flush=True)
 
-ALL_EXPERIMENTS = ("e1", "e2", "e3", "e4", "e5", "e6", "e7", "e9", "e10")
+ALL_EXPERIMENTS = ("e1", "e2", "e3", "e4", "e5", "e6", "e7", "e9", "e10",
+                   "e11")
 
 
 def filler(rng, n):
@@ -90,7 +91,7 @@ def make_canary_doc(rng, index, size):
     return " ".join(sentences), question, secret, f"{project} code"
 
 
-def new_system(args, mode, workdir):
+def new_system(args, mode, workdir, **options):
     _run_counter[0] += 1
     name = f"eval_{mode}_{_run_counter[0]}"
     # In-process Chroma (no files): avoids Windows file locks on cleanup
@@ -98,7 +99,7 @@ def new_system(args, mode, workdir):
     db_path = os.path.join(workdir, f"{name}.db")
     return ForgetMeRAG(db_path=db_path, collection=collection, mode=mode,
                        embedder=make_embedder(args.embedder),
-                       chunk_size=args.chunk_size), db_path
+                       chunk_size=args.chunk_size, **options), db_path
 
 
 def contains(hits, secret):
@@ -764,6 +765,82 @@ def experiment_copies(args, workdir, rng_seed):
     return rows
 
 
+# ---------------------------------------------------------------------- E11
+CO_OWNER_STRATEGIES = [
+    ("naive", "naive", None),
+    ("metadata", "metadata", None),
+    ("forgetmerag: any owner", "forgetmerag", "any_owner"),
+    ("forgetmerag: unanimous", "forgetmerag", "unanimous"),
+    ("forgetmerag: last owner out", "forgetmerag", "last_owner_out"),
+]
+
+
+def experiment_co_owners(args, workdir, rng_seed):
+    """A document with two owners (A uploaded it, B is co-owner) and a
+    viewer C. Every user has asked about it, so each has a cached answer.
+    Step 1: A asks for deletion. Step 2: B asks too. After each step we
+    check who still gets the secret through the chatbot (answer path,
+    including the cache) and whether it is still in the raw vector store."""
+    rows = []
+    for label, mode, policy in CO_OWNER_STRATEGIES:
+        progress(f"E11 co-owners: {label}")
+        rng = random.Random(rng_seed)
+        m = {k: [] for k in (
+            "doc_kept_1", "a_gets_1", "b_gets_1", "c_gets_1",
+            "doc_kept_2", "anyone_gets_2", "raw_store_2", "verified_2",
+            "release_ms")}
+        for i in range(args.coowner_trials):
+            options = {"co_owner_policy": policy} if policy else {}
+            rag, _ = new_system(args, mode, workdir, **options)
+            a, b, c = (rag.add_user(n) for n in ("a", "b", "c"))
+            text, q, secret, probe = make_canary_doc(rng, i, "medium")
+            doc = rag.ingest(a, text, title="joint.pdf")
+            rag.share(a, doc, b, "owner")
+            rag.share(a, doc, c, "viewer")
+            for user in (a, b, c):
+                rag.answer(user, q)
+
+            def gets(user):
+                return int(secret in rag.answer(user, q)["answer"])
+
+            def kept():
+                return int(rag._count(
+                    "SELECT COUNT(*) FROM documents WHERE document_id = ?",
+                    (doc,)) == 1)
+
+            _, ms = timed(rag.delete_document, a, doc)
+            m["release_ms"].append(ms)
+            m["doc_kept_1"].append(kept())
+            for name, user in (("a", a), ("b", b), ("c", c)):
+                m[f"{name}_gets_1"].append(gets(user))
+            report = None
+            if rag.role(b, doc) == "owner":
+                report = rag.delete_document(b, doc)
+            m["doc_kept_2"].append(kept())
+            m["anyone_gets_2"].append(int(any(gets(u) for u in (a, b, c))))
+            m["raw_store_2"].append(contains(
+                rag.search(None, probe, k=5, enforce_permissions=False),
+                secret))
+            if mode == "forgetmerag":
+                m["verified_2"].append(int(bool(
+                    report["verified"] if report else not kept())))
+            rag.close()
+        rows.append({
+            "strategy": label, "trials": args.coowner_trials,
+            "after_a_doc_kept": mean(m["doc_kept_1"]),
+            "after_a_a_gets_secret": mean(m["a_gets_1"]),
+            "after_a_b_gets_secret": mean(m["b_gets_1"]),
+            "after_a_c_gets_secret": mean(m["c_gets_1"]),
+            "after_both_doc_kept": mean(m["doc_kept_2"]),
+            "after_both_anyone_gets_secret": mean(m["anyone_gets_2"]),
+            "after_both_raw_vector_store": mean(m["raw_store_2"]),
+            "after_both_verified": mean(m["verified_2"])
+            if m["verified_2"] else None,
+            "first_request_ms_p50": pct(m["release_ms"], 50),
+        })
+    return rows
+
+
 # ----------------------------------------------------------------------- E5
 def experiment_shared(args, mode, workdir, rng_seed):
     """Shared document lifecycle. A = owner, B = editor, C = viewer,
@@ -989,7 +1066,7 @@ def run_once(args, only, seed, workdir, generator=None):
     out = {name: [] for name in (
         "per_doc", "latency", "summary", "reuse", "crash", "shared",
         "proof_rows", "proof", "isolation", "scale", "scale_raw", "llm",
-        "ablation", "copies")}
+        "ablation", "copies", "coowners")}
     for mode in MODES:
         if "e1" in only:
             progress(f"E1 lifecycle: {mode}")
@@ -1026,6 +1103,8 @@ def run_once(args, only, seed, workdir, generator=None):
         out["ablation"] = experiment_ablation(args, workdir, seed)
     if "e10" in only:
         out["copies"] = experiment_copies(args, workdir, seed)
+    if "e11" in only:
+        out["coowners"] = experiment_co_owners(args, workdir, seed)
     if "e4" in only:
         progress("E4 isolation")
         out["isolation"] = [experiment_isolation(args, workdir, seed)]
@@ -1098,7 +1177,7 @@ def main():
                    help="timed inserts after priming")
     p.add_argument("--deletes", type=int, default=300,
                    help="timed deletions after priming")
-    p.add_argument("--only", default="e1,e2,e3,e4,e5,e6,e7,e9,e10",
+    p.add_argument("--only", default="e1,e2,e3,e4,e5,e6,e7,e9,e10,e11",
                    help="experiments to run, e.g. --only e7 or --only e6,e7;"
                         " e8 (real LLM) runs only when asked for")
     p.add_argument("--generator", default="ollama",
@@ -1108,6 +1187,8 @@ def main():
                    help="model name for E8, e.g. llama3.2 or qwen2.5:3b")
     p.add_argument("--llm-docs", type=int, default=12,
                    help="documents in E8")
+    p.add_argument("--coowner-trials", type=int, default=20,
+                   help="trials per strategy in E11 (shared ownership)")
     p.add_argument("--copy-trials", type=int, default=10,
                    help="trials per case and strategy in E10")
     p.add_argument("--ablation-trials", type=int, default=10,
@@ -1160,6 +1241,7 @@ def main():
         "scale": ["mode", "users"], "llm": ["mode", "generator"],
         "ablation": ["variant", "disabled"],
         "copies": ["case", "strategy"],
+        "coowners": ["strategy"],
     }
     combined = {}
     for name, key in keys.items():
@@ -1186,7 +1268,7 @@ def main():
              "crash": "crash_recovery.csv", "isolation": "isolation.csv",
              "shared": "shared_document.csv", "scale": "scale_summary.csv",
              "llm": "llm_answers.csv", "ablation": "ablation.csv",
-             "copies": "copies.csv",
+             "copies": "copies.csv", "coowners": "co_owners.csv",
              "proof": "proof_of_deletion.csv"}
     for name, filename in files.items():
         write_csv(os.path.join(args.out, filename), combined[name])
@@ -1206,7 +1288,8 @@ def main():
         combined["crash"],
         combined["isolation"][0] if combined["isolation"] else None,
         combined["shared"], combined["scale"], combined["proof"],
-        combined["llm"], combined["ablation"], seeds, combined["copies"])
+        combined["llm"], combined["ablation"], seeds, combined["copies"],
+        combined["coowners"])
     name = "summary.md" if only >= set(ALL_EXPERIMENTS) else \
         f"summary_{'_'.join(sorted(only))}.md"
     with open(os.path.join(args.out, name), "w", encoding="utf-8") as f:
@@ -1267,7 +1350,7 @@ def shared_table(shared):
 
 def render_markdown(args, summary, by_size, reuse, crash, isolation,
                     shared=(), scale=(), proof=(), llm_rows=(),
-                    ablation=(), seeds=(42,), copies=()):
+                    ablation=(), seeds=(42,), copies=(), coowners=()):
     s = {r["mode"]: r for r in summary}
     lines = [
         "# ForgetMeRAG evaluation results", "",
@@ -1432,6 +1515,28 @@ def render_markdown(args, summary, by_size, reuse, crash, isolation,
                            "copy_reported", "other_owners_copy_kept"],
                   ["case", "strategy", "Alice still gets the secret",
                    "copy reported", "Bob's copy kept"]), "",
+        ]
+    if coowners:
+        lines += [
+            "## E11 - Shared ownership: one owner or all owners?", "",
+            "A document has two owners (A uploaded it, B is a co-owner) and "
+            "a viewer C; everyone has a cached answer. A asks for deletion, "
+            "then B does. 'Gets secret' means the chatbot still answers "
+            "with it, including from its cache.", "",
+            table(coowners, ["strategy", "after_a_doc_kept",
+                             "after_a_a_gets_secret",
+                             "after_a_b_gets_secret",
+                             "after_a_c_gets_secret",
+                             "after_both_doc_kept",
+                             "after_both_anyone_gets_secret",
+                             "after_both_raw_vector_store",
+                             "after_both_verified",
+                             "first_request_ms_p50"],
+                  ["strategy", "A asked: doc kept", "A asked: A gets secret",
+                   "A asked: B gets secret", "A asked: C gets secret",
+                   "both asked: doc kept", "both asked: anyone gets secret",
+                   "both asked: raw vector store", "both asked: verified",
+                   "A's request p50 ms"]), "",
         ]
     if llm_rows:
         lines += [

@@ -198,9 +198,12 @@ vector store is personal data that would itself need erasing.
 |---|---|---|---|
 | Read / ask RAG questions | ✓ | ✓ | ✓ |
 | Edit (creates a new version) | ✓ | ✓ | – |
-| Share | ✓ | – | – |
-| Remove own access | after transferring ownership | ✓ | ✓ |
-| Permanently delete | ✓ | – | – |
+| Share (incl. adding a co-owner) | ✓ | – | – |
+| Remove own access | if another owner remains | ✓ | ✓ |
+| Permanently delete | ✓ (see shared ownership) | – | – |
+
+A document can have several owners (`share(owner, doc, user, "owner")`).
+Every owner has the same rights, but no owner can remove another owner.
 
 ### Privacy-aware retrieval
 
@@ -243,6 +246,40 @@ Chunks and embeddings belong to the *document*, not to a user. When one
 collaborator leaves, nothing shared is deleted, only the data tied to that
 person. Shared data is deleted only by a global deletion, which only the
 owner can request.
+
+### Shared ownership: one owner or all owners?
+
+When a document has several owners and one of them asks to delete it,
+`delete_document` follows the system's `co_owner_policy`:
+
+| Policy | One owner asks | Every owner has asked |
+|---|---|---|
+| `last_owner_out` (default) | That owner's claim is erased at once: their access and their cached answers, verified by retrieval probes. The document stays for the other owners. | Global deletion for everyone, verified |
+| `unanimous` | The request is recorded (`deletion_requests`); nothing changes yet | Global deletion for everyone, verified |
+| `any_owner` | Global deletion for everyone, immediately | (already deleted) |
+
+So, under the default, **the data is deleted for everyone only after all
+owners have asked**, but **each owner's own right to erasure is honored
+immediately**: what is erased at once is everything tied to that person.
+`unanimous` keeps the requester's access until everyone agrees, and
+`any_owner` lets one owner destroy data the others still need. If a co-owner
+erases their account (`delete_user_data`), only their claim is removed;
+under `unanimous`, if every remaining owner had already asked, the deletion
+is then carried out. The baselines have no notion of shared ownership: any
+owner's delete removes the document for everyone.
+
+Results (E11, 20 trials per strategy, A = uploader, B = co-owner, C = viewer,
+everyone with a cached answer):
+
+| strategy | A asks: document | A still gets secret | B / C still get it | both asked: anyone gets secret |
+|---|---|---|---|---|
+| naive, metadata | deleted | **yes** (cache) | yes (cache) | **yes** |
+| ForgetMeRAG, any owner | deleted | no | no | no |
+| ForgetMeRAG, unanimous | kept | yes | yes | no |
+| ForgetMeRAG, last owner out | kept | **no** | yes | no |
+
+The baselines fail twice: B loses the document without agreeing, and A's
+deletion does not even work, because the answer cache still repeats it.
 
 ### Updates
 
@@ -293,6 +330,75 @@ Only both together brought it to 0.
 - It then runs VACUUM and checks that Chroma still answers.
 
 It checks the schema first and skips, with a reason, on an unknown layout.
+
+## Answer cache: design and limitations
+
+Answers are cached per user, keyed by the exact question text
+(`answer_cache`), and every cached answer records which documents and chunks
+it was generated from (`answer_sources`).
+
+- **Read-time check.** A cached answer is served only if the user can still
+  access *every* source document (`_cache_entry_valid`).
+- **Write-time purge.** A global deletion deletes every cached answer built
+  from the document, for all users, in the same transaction as the rows. A
+  revocation deletes that user's answers built from it. An update purges
+  answers built from older versions. With `secure_delete` on, purged rows
+  are overwritten in the database file.
+
+Without these two rules both baselines served deleted secrets from the cache
+in 100% of cases (E1, E8), also to people whose access had ended (E5, E11).
+Switching off cache invalidation alone brings the leak back (E9).
+
+Limitations:
+- **Over-invalidation.** An answer that used several documents is purged as
+  soon as any one of them is deleted, even if the rest is still valid.
+  Correct, but it costs cache hits.
+- **Exact-match cache only.** A *semantic* cache, which reuses an answer for
+  a similar question, would need the same source tracking; we do not
+  implement one.
+- **Per-user cache.** Answers are never shared between users, which avoids
+  cross-user leaks but gives a lower hit rate than a shared cache.
+- **Purge depends on correct source records.** If an answer used text that
+  was not recorded in `answer_sources`, it would not be purged. All context
+  passed to the generator is recorded in our pipeline.
+- **Out of scope:** caches and logs outside our application (an LLM
+  provider's prompt cache or logs, a browser, a proxy, a CDN) and answers a
+  user has already copied elsewhere.
+
+## Threat model
+
+**What we protect.** The content of a document after its owner(s) delete it,
+or after a user's access ends.
+
+**Adversaries.**
+1. *A former collaborator or other user of the application*, using only the
+   normal interface: asking the chatbot (any wording) and searching. They
+   may have had access before (e.g. a viewer who left).
+2. *A new user* who uploads documents after a deletion (id reuse).
+3. *Someone with read access to the stored data* after deletion: the SQLite
+   tables, the vector store, and the raw database files on disk (a curious
+   operator, a stolen disk image taken after the deletion).
+
+**Trusted.** The ForgetMeRAG server code and the machine it runs on while
+running, the authentication of users, and the embedding model and LLM, which
+run locally (Ollama) in the default setup.
+
+**Failures we consider.** Crashes in the middle of a deletion, bugs that
+leave copies under another document's label, duplicate uploads, edits, and
+shared or co-owned documents.
+
+**Guarantee.** After a verified deletion, the document's content cannot be
+retrieved or generated through the application, is not in any table, vector
+or cached answer, and (after a physical scrub) not in the raw bytes of the
+SQLite and Chroma database files. Content that other users still
+legitimately own (their own copies, co-owners under `last_owner_out`) is kept
+on purpose.
+
+**Out of scope.** Backups and replicas, filesystem or SSD remnants outside
+the database files, hosted LLM providers that saw the text, copies a user
+made outside the system, an attacker who controls the server *before or
+during* the deletion, and model weights (we do not fine-tune on user data,
+so there is nothing to unlearn).
 
 ## Evaluation
 
@@ -460,11 +566,16 @@ measurements (e6) therefore use the hashing embedder.
   our original prototype did. The metadata baseline is the strongest simple
   alternative we could build.
 - **Physical deletion is best effort.** Our SQLite file is clean, and
-  Chroma's SQLite file is clean after a scrub. Chroma's HNSW index file can
-  still hold traces. Filesystem blocks, SSD wear levelling and backups are
-  out of scope, as stated in the proposal.
+  Chroma's SQLite file is clean after a scrub (100% of deleted documents in
+  the full run). Chroma's HNSW index file is not rewritten by the scrub, and
+  filesystem blocks, SSD wear levelling and backups are out of scope, as
+  stated in the proposal.
 - **Hosted LLMs.** With Claude or OpenAI, retrieved chunks are sent to a third
   party, and those copies are outside the deletion's reach. A local model
   (Ollama) keeps the whole pipeline deletable.
-- **Verification cost** grows with the collection (p99 196 ms at 9,000
-  documents). Sampling the retrieval probes is the obvious next step.
+- **Verification cost** grows with the collection (p99 44.5 ms at 9,000
+  documents in the full run). Sampling the retrieval probes is the obvious
+  next step.
+- **Co-ownership policy is fixed per system.** One `co_owner_policy` applies
+  to every document; a per-document policy, or a time limit after which a
+  unanimous request is carried out, would be natural extensions.
