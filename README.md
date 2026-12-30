@@ -3,12 +3,15 @@
 **Verifiable data deletion in Retrieval-Augmented Generation systems.**
 Karthikayani Devaraj · Athila Koli · Boston University
 
-When a document enters a RAG pipeline it stops being one file. It becomes
-chunks, embeddings, metadata, cached answers and version history, often
-shared with other users. ForgetMeRAG records that lineage and uses it to
-delete every derived representation, keep shared documents available to the
-collaborators who still have access, and **prove** the deletion from the
-content itself, not just from the metadata.
+**Can a chatbot still repeat a fact after its source document is deleted?**
+
+In our synthetic tests, both baseline systems returned the deleted fact every time we repeated a cached question. ForgetMeRAG returned it **0% of the time** in that test. It also recovered **60 of 60 interrupted deletions**.
+
+We track how a document becomes chunks, embeddings, metadata and cached answers. When someone removes a document, the system follows those links, checks what other collaborators still own, then tests whether the deleted content can still be retrieved.
+
+These checks cover the application. Physical storage is a separate problem. We found residual data in ChromaDB's on-disk index even after cleanup.
+
+[Evaluation results](#headline-results) · [Run the demo](#live-demo) · [System design](#design)
 
 ## How to check our work
 
